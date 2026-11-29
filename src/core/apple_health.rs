@@ -3,7 +3,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -22,17 +22,30 @@ pub struct AppleHealthImportResult {
     pub by_type: BTreeMap<String, usize>,
 }
 
+struct StepInterval {
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    steps: f64,
+    source_name: String,
+}
+
 /// Import Apple Health data from either an `export.xml` file or a `.zip` archive
 /// containing `apple_health_export/export.xml` (or any `*export.xml`).
 ///
 /// Supported record types:
-/// - `HKQuantityTypeIdentifierBodyMass` → `weight` (kg, auto-converts lb → kg)
+/// - `HKQuantityTypeIdentifierBodyMass` → `weight` (kg, auto-converts lb/g → kg)
 /// - `HKQuantityTypeIdentifierStepCount` → `steps` (aggregated per local day in configured tz)
-/// - `HKCategoryTypeIdentifierSleepAnalysis` → `sleep_hours` (asleep segments summed per wake local date)
+/// - `HKCategoryTypeIdentifierSleepAnalysis` → `sleep_hours` (unioned asleep intervals per wake local date)
 /// - `HKQuantityTypeIdentifierHeartRate` → `heart_rate` (bpm)
 ///
-/// Deduplication: exact `(type, timestamp, value, source="apple_health")` duplicates are skipped,
-/// making re-imports idempotent.
+/// Deduplication & overlap policy:
+/// - Raw XML samples are deduplicated intra-file by `(sourceName, device, type, startDate, endDate, value, unit)`.
+/// - Overlapping asleep intervals across sources/stages (e.g. `Asleep` + `AsleepCore`) are unioned
+///   so identical sleep periods are never double-counted.
+/// - Overlapping step intervals across different sources prefer Apple Watch sources over phone/other
+///   sources to avoid double-counting simultaneous Watch + iPhone step samples.
+/// - Daily aggregated metrics (`steps`, `sleep_hours`) use idempotent snapshot replacement keyed by
+///   `(source = 'apple_health', type, local_date)` so refreshed exports update the daily total cleanly.
 pub fn import_file(db: &Database, config: &Config, path: &Path) -> Result<AppleHealthImportResult> {
     let tz = config.resolve_tz()?;
     let ext = path
@@ -67,7 +80,7 @@ pub fn import_file(db: &Database, config: &Config, path: &Path) -> Result<AppleH
     }
 }
 
-/// Stream-parse Apple Health XML from any `BufRead` source and insert deduplicated metrics.
+/// Stream-parse Apple Health XML from any `BufRead` source and atomically insert/upsert metrics.
 pub fn import_xml_reader<R: BufRead>(
     db: &Database,
     reader: R,
@@ -75,23 +88,54 @@ pub fn import_xml_reader<R: BufRead>(
 ) -> Result<AppleHealthImportResult> {
     let mut xml = Reader::from_reader(reader);
     xml.config_mut().trim_text(true);
+    xml.config_mut().check_end_names = true;
 
     let mut buf = Vec::with_capacity(8192);
+    let mut saw_health_data_start = false;
+    let mut saw_health_data_end = false;
+
+    let mut seen_raw: HashSet<(String, String, String, String, String, String, String)> =
+        HashSet::new();
+    let mut skipped_in_batch = 0usize;
+
     let mut direct_metrics: Vec<Metric> = Vec::new();
-    let mut daily_steps: BTreeMap<NaiveDate, f64> = BTreeMap::new();
-    let mut daily_sleep_secs: BTreeMap<NaiveDate, i64> = BTreeMap::new();
+    let mut step_intervals_by_day: BTreeMap<NaiveDate, Vec<StepInterval>> = BTreeMap::new();
+    let mut sleep_intervals: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
 
     loop {
         match xml.read_event_into(&mut buf) {
-            Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e)) => {
-                if e.name().as_ref() == b"Record" {
-                    handle_record(
-                        e,
-                        tz,
-                        &mut direct_metrics,
-                        &mut daily_steps,
-                        &mut daily_sleep_secs,
-                    )?;
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"HealthData" => saw_health_data_start = true,
+                b"Record" => handle_record(
+                    e,
+                    tz,
+                    &mut seen_raw,
+                    &mut skipped_in_batch,
+                    &mut direct_metrics,
+                    &mut step_intervals_by_day,
+                    &mut sleep_intervals,
+                )?,
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) => match e.name().as_ref() {
+                b"HealthData" => {
+                    saw_health_data_start = true;
+                    saw_health_data_end = true;
+                }
+                b"Record" => handle_record(
+                    e,
+                    tz,
+                    &mut seen_raw,
+                    &mut skipped_in_batch,
+                    &mut direct_metrics,
+                    &mut step_intervals_by_day,
+                    &mut sleep_intervals,
+                )?,
+                _ => {}
+            },
+            Ok(Event::End(ref e)) => {
+                if e.name().as_ref() == b"HealthData" {
+                    saw_health_data_end = true;
                 }
             }
             Ok(Event::Eof) => break,
@@ -105,80 +149,136 @@ pub fn import_xml_reader<R: BufRead>(
         buf.clear();
     }
 
-    // Materialize daily-aggregated steps and sleep_hours at local noon (deterministic timestamp for dedup).
-    for (date, total_steps) in daily_steps {
-        if total_steps > 0.0 {
+    if !saw_health_data_start || !saw_health_data_end {
+        bail!(
+            "truncated or incomplete Apple Health XML: missing closing </HealthData> root element"
+        );
+    }
+
+    // Aggregate daily steps with multi-source overlap suppression (Watch > Phone/other).
+    let mut daily_snapshots: Vec<(NaiveDate, Metric)> = Vec::new();
+    for (date, intervals) in step_intervals_by_day {
+        let total_steps = aggregate_step_intervals(intervals);
+        if total_steps > 0.0 && total_steps.is_finite() {
             let mut m = Metric::new("steps".to_string(), total_steps.round());
             m.timestamp = tz.local_date_to_utc_noon(date);
             m.source = APPLE_HEALTH_SOURCE.to_string();
-            direct_metrics.push(m);
+            daily_snapshots.push((date, m));
         }
     }
 
+    // Union overlapping asleep intervals globally, then bucket by wake-up local date.
+    let merged_sleep = merge_intervals(sleep_intervals);
+    let mut daily_sleep_secs: BTreeMap<NaiveDate, i64> = BTreeMap::new();
+    for (start_ts, end_ts) in merged_sleep {
+        let secs = (end_ts - start_ts).num_seconds();
+        if secs > 0 {
+            let wake_date = tz.date_of(end_ts);
+            *daily_sleep_secs.entry(wake_date).or_insert(0) += secs;
+        }
+    }
     for (date, total_secs) in daily_sleep_secs {
         if total_secs > 0 {
             let hours = ((total_secs as f64 / 3600.0) * 100.0).round() / 100.0;
             let mut m = Metric::new("sleep_hours".to_string(), hours);
             m.timestamp = tz.local_date_to_utc_noon(date);
             m.source = APPLE_HEALTH_SOURCE.to_string();
-            direct_metrics.push(m);
+            daily_snapshots.push((date, m));
         }
     }
 
-    // Track per-type newly inserted counts cleanly by checking each before insert inside transaction.
-    // To report accurate `by_type` for newly imported rows, deduplicate against DB and within batch.
-    let mut unique_batch: Vec<Metric> = Vec::with_capacity(direct_metrics.len());
-    let mut seen_in_batch = std::collections::HashSet::new();
-    let mut skipped_in_batch = 0usize;
-    for m in direct_metrics {
-        let key = (
-            m.metric_type.clone(),
-            m.timestamp.to_rfc3339(),
-            (m.value * 1_000_000.0).round() as i64,
-        );
-        if seen_in_batch.insert(key) {
-            unique_batch.push(m);
-        } else {
-            skipped_in_batch += 1;
-        }
-    }
-
-    let mut to_insert = Vec::new();
-    let mut skipped_db = 0usize;
-    for m in unique_batch {
-        if db.metric_exists(&m.metric_type, m.timestamp, m.value, &m.source)? {
-            skipped_db += 1;
-        } else {
-            to_insert.push(m);
-        }
-    }
-
-    let mut by_type: BTreeMap<String, usize> = BTreeMap::new();
-    for m in &to_insert {
-        *by_type.entry(m.metric_type.clone()).or_insert(0) += 1;
-    }
-
-    let (inserted, skipped_tx) = db.insert_metrics_dedup(&to_insert)?;
+    // Atomically insert direct samples and upsert/replace daily snapshots in one transaction.
+    let (imported, skipped_db, by_type) =
+        db.import_apple_health_atomic(&direct_metrics, &daily_snapshots, tz)?;
 
     Ok(AppleHealthImportResult {
-        imported: inserted,
-        skipped_duplicates: skipped_in_batch + skipped_db + skipped_tx,
+        imported,
+        skipped_duplicates: skipped_in_batch + skipped_db,
         by_type,
     })
 }
 
+fn source_priority(source_name: &str) -> u8 {
+    let lower = source_name.to_lowercase();
+    if lower.contains("watch") {
+        2
+    } else if !lower.is_empty() {
+        1
+    } else {
+        0
+    }
+}
+
+/// Sum step intervals on a single day, suppressing lower-priority intervals from different
+/// sources that overlap in time with a higher-priority source (e.g. Apple Watch vs iPhone).
+fn aggregate_step_intervals(mut intervals: Vec<StepInterval>) -> f64 {
+    intervals.sort_by(|a, b| {
+        source_priority(&b.source_name)
+            .cmp(&source_priority(&a.source_name))
+            .then_with(|| a.start.cmp(&b.start))
+            .then_with(|| a.end.cmp(&b.end))
+    });
+
+    let mut accepted: Vec<StepInterval> = Vec::with_capacity(intervals.len());
+    let mut total = 0.0;
+
+    for iv in intervals {
+        let overlapped_by_other_source = accepted.iter().any(|existing| {
+            existing.source_name != iv.source_name
+                && existing.start < iv.end
+                && iv.start < existing.end
+        });
+        if !overlapped_by_other_source {
+            total += iv.steps;
+            accepted.push(iv);
+        }
+    }
+    total
+}
+
+/// Merge overlapping or adjacent `[start, end]` intervals into disjoint intervals (set union).
+fn merge_intervals(
+    mut intervals: Vec<(DateTime<Utc>, DateTime<Utc>)>,
+) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    if intervals.is_empty() {
+        return intervals;
+    }
+    intervals.sort_by_key(|&(start, end)| (start, end));
+    let mut merged: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if end <= start {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            if end > last.1 {
+                last.1 = end;
+            }
+            continue;
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_record(
     e: &BytesStart<'_>,
     tz: &AppTz,
+    seen_raw: &mut HashSet<(String, String, String, String, String, String, String)>,
+    skipped_in_batch: &mut usize,
     direct_metrics: &mut Vec<Metric>,
-    daily_steps: &mut BTreeMap<NaiveDate, f64>,
-    daily_sleep_secs: &mut BTreeMap<NaiveDate, i64>,
+    step_intervals_by_day: &mut BTreeMap<NaiveDate, Vec<StepInterval>>,
+    sleep_intervals: &mut Vec<(DateTime<Utc>, DateTime<Utc>)>,
 ) -> Result<()> {
     let mut rec_type: Option<String> = None;
     let mut unit: Option<String> = None;
     let mut value: Option<String> = None;
     let mut start_date: Option<String> = None;
     let mut end_date: Option<String> = None;
+    let mut source_name: Option<String> = None;
+    let mut device: Option<String> = None;
 
     for attr in e.attributes().flatten() {
         match attr.key.as_ref() {
@@ -187,6 +287,8 @@ fn handle_record(
             b"value" => value = attr.unescape_value().ok().map(|s| s.into_owned()),
             b"startDate" => start_date = attr.unescape_value().ok().map(|s| s.into_owned()),
             b"endDate" => end_date = attr.unescape_value().ok().map(|s| s.into_owned()),
+            b"sourceName" => source_name = attr.unescape_value().ok().map(|s| s.into_owned()),
+            b"device" => device = attr.unescape_value().ok().map(|s| s.into_owned()),
             _ => {}
         }
     }
@@ -195,45 +297,99 @@ fn handle_record(
         return Ok(());
     };
 
+    if !matches!(
+        rec_type.as_str(),
+        "HKQuantityTypeIdentifierBodyMass"
+            | "HKQuantityTypeIdentifierHeartRate"
+            | "HKQuantityTypeIdentifierStepCount"
+            | "HKCategoryTypeIdentifierSleepAnalysis"
+    ) {
+        return Ok(());
+    }
+
+    // Intra-file raw sample deduplication keyed by (sourceName, device, type, startDate, endDate, value, unit).
+    let raw_key = (
+        source_name.clone().unwrap_or_default(),
+        device.clone().unwrap_or_default(),
+        rec_type.clone(),
+        start_date.clone().unwrap_or_default(),
+        end_date.clone().unwrap_or_default(),
+        value.clone().unwrap_or_default(),
+        unit.clone().unwrap_or_default(),
+    );
+    if !seen_raw.insert(raw_key) {
+        *skipped_in_batch += 1;
+        return Ok(());
+    }
+
+    let meta_note = build_source_metadata_note(source_name.as_deref(), device.as_deref());
+
     match rec_type.as_str() {
         "HKQuantityTypeIdentifierBodyMass" => {
             let (Some(v_str), Some(ts_str)) = (value.as_deref(), start_date.as_deref()) else {
                 return Ok(());
             };
-            let (Ok(raw_val), Ok(ts)) = (v_str.parse::<f64>(), parse_apple_timestamp(ts_str))
-            else {
-                return Ok(());
-            };
-            let kg = match unit.as_deref().map(|u| u.to_lowercase()).as_deref() {
+            let raw_val = parse_finite_positive(v_str, "BodyMass")?;
+            let ts = parse_apple_timestamp(ts_str)?;
+            let kg = match unit.as_deref().map(|u| u.trim().to_lowercase()).as_deref() {
+                None | Some("") | Some("kg") => (raw_val * 100.0).round() / 100.0,
                 Some("lb") | Some("lbs") => (raw_val * 0.45359237 * 100.0).round() / 100.0,
-                _ => (raw_val * 100.0).round() / 100.0,
+                Some("g") => ((raw_val / 1000.0) * 100.0).round() / 100.0,
+                Some(other) => bail!("unsupported BodyMass unit '{}' in Apple Health XML", other),
             };
+            if !kg.is_finite() || kg <= 0.0 {
+                bail!("BodyMass value '{}' produced non-finite weight", v_str);
+            }
             let mut m = Metric::new("weight".to_string(), kg);
             m.timestamp = ts;
             m.source = APPLE_HEALTH_SOURCE.to_string();
+            m.note = meta_note;
             direct_metrics.push(m);
         }
         "HKQuantityTypeIdentifierHeartRate" => {
             let (Some(v_str), Some(ts_str)) = (value.as_deref(), start_date.as_deref()) else {
                 return Ok(());
             };
-            let (Ok(bpm), Ok(ts)) = (v_str.parse::<f64>(), parse_apple_timestamp(ts_str)) else {
-                return Ok(());
-            };
-            let mut m = Metric::new("heart_rate".to_string(), (bpm * 10.0).round() / 10.0);
+            let bpm = parse_finite_positive(v_str, "HeartRate")?;
+            let ts = parse_apple_timestamp(ts_str)?;
+            match unit.as_deref().map(|u| u.trim().to_lowercase()).as_deref() {
+                None | Some("") | Some("count/min") | Some("bpm") => {}
+                Some(other) => bail!("unsupported HeartRate unit '{}' in Apple Health XML", other),
+            }
+            let rounded = (bpm * 10.0).round() / 10.0;
+            if !rounded.is_finite() {
+                bail!("HeartRate value '{}' overflowed", v_str);
+            }
+            let mut m = Metric::new("heart_rate".to_string(), rounded);
             m.timestamp = ts;
             m.source = APPLE_HEALTH_SOURCE.to_string();
+            m.note = meta_note;
             direct_metrics.push(m);
         }
         "HKQuantityTypeIdentifierStepCount" => {
-            let (Some(v_str), Some(ts_str)) = (value.as_deref(), start_date.as_deref()) else {
+            let (Some(v_str), Some(start_str)) = (value.as_deref(), start_date.as_deref()) else {
                 return Ok(());
             };
-            let (Ok(steps), Ok(ts)) = (v_str.parse::<f64>(), parse_apple_timestamp(ts_str)) else {
-                return Ok(());
+            let steps = parse_finite_non_negative(v_str, "StepCount")?;
+            match unit.as_deref().map(|u| u.trim().to_lowercase()).as_deref() {
+                None | Some("") | Some("count") | Some("steps") => {}
+                Some(other) => bail!("unsupported StepCount unit '{}' in Apple Health XML", other),
+            }
+            let start_ts = parse_apple_timestamp(start_str)?;
+            let end_ts = match end_date.as_deref() {
+                Some(es) => parse_apple_timestamp(es)?.max(start_ts),
+                None => start_ts,
             };
-            let local_date = tz.date_of(ts);
-            *daily_steps.entry(local_date).or_insert(0.0) += steps;
+            let local_date = tz.date_of(start_ts);
+            step_intervals_by_day
+                .entry(local_date)
+                .or_default()
+                .push(StepInterval {
+                    start: start_ts,
+                    end: end_ts,
+                    steps,
+                    source_name: source_name.unwrap_or_default(),
+                });
         }
         "HKCategoryTypeIdentifierSleepAnalysis" => {
             let (Some(v_str), Some(start_str), Some(end_str)) =
@@ -244,23 +400,57 @@ fn handle_record(
             if !is_asleep_value(v_str) {
                 return Ok(());
             }
-            let (Ok(start_ts), Ok(end_ts)) = (
-                parse_apple_timestamp(start_str),
-                parse_apple_timestamp(end_str),
-            ) else {
-                return Ok(());
-            };
-            let secs = (end_ts - start_ts).num_seconds();
-            if secs > 0 {
-                // Bucket sleep by wake-up local calendar date
-                let wake_date = tz.date_of(end_ts);
-                *daily_sleep_secs.entry(wake_date).or_insert(0) += secs;
+            let start_ts = parse_apple_timestamp(start_str)?;
+            let end_ts = parse_apple_timestamp(end_str)?;
+            if end_ts > start_ts {
+                sleep_intervals.push((start_ts, end_ts));
             }
         }
         _ => {}
     }
 
     Ok(())
+}
+
+fn build_source_metadata_note(source_name: Option<&str>, device: Option<&str>) -> Option<String> {
+    let src = source_name.map(str::trim).filter(|s| !s.is_empty());
+    let dev = device.map(str::trim).filter(|s| !s.is_empty());
+    match (src, dev) {
+        (Some(s), Some(d)) => Some(format!("{s} | {d}")),
+        (Some(s), None) => Some(s.to_string()),
+        (None, Some(d)) => Some(d.to_string()),
+        (None, None) => None,
+    }
+}
+
+fn parse_finite_positive(raw: &str, field: &str) -> Result<f64> {
+    let val: f64 = raw
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid numeric value '{}' for {}", raw, field))?;
+    if !val.is_finite() || val <= 0.0 || !(val * 100.0).is_finite() {
+        bail!(
+            "invalid non-finite or non-positive value '{}' for {}",
+            raw,
+            field
+        );
+    }
+    Ok(val)
+}
+
+fn parse_finite_non_negative(raw: &str, field: &str) -> Result<f64> {
+    let val: f64 = raw
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid numeric value '{}' for {}", raw, field))?;
+    if !val.is_finite() || val < 0.0 || !(val * 100.0).is_finite() {
+        bail!(
+            "invalid non-finite or negative value '{}' for {}",
+            raw,
+            field
+        );
+    }
+    Ok(val)
 }
 
 fn is_asleep_value(v: &str) -> bool {

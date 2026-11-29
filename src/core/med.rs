@@ -3,7 +3,9 @@ use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::core::tz::AppTz;
+use crate::core::tz::{
+    AppTz, MAX_LOOKBACK_DAYS, checked_add_days_i64, checked_sub_days, validate_supported_date,
+};
 use crate::db::Database;
 use crate::models::config::Config;
 use crate::models::med::{Frequency, MedTiming, Medication, Route, parse_dose};
@@ -68,6 +70,161 @@ pub struct DueMedication {
     pub low_stock: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// Shared single-source-of-truth evaluation of a medication's daily schedule/doses.
+#[derive(Debug, Clone)]
+pub struct DayScheduleEval {
+    pub required: u32,
+    pub taken_total: u32,
+    pub effective_taken: u32,
+    pub due_slots: Vec<String>,
+    pub remaining_doses: u32,
+    pub adherent: bool,
+}
+
+impl DayScheduleEval {
+    pub fn adherence_ratio(&self) -> f64 {
+        if self.required == 0 {
+            1.0
+        } else {
+            f64::from(self.effective_taken.min(self.required)) / f64::from(self.required)
+        }
+    }
+}
+
+/// Effective daily dose requirement shared across `med due`, `med status`, and `context`.
+///
+/// Precedence: when `med.schedule` is non-empty for a daily-scheduled medication,
+/// `required = max(schedule.len(), frequency.required_per_day())`.
+/// Returns `None` for `Weekly` and `AsNeeded`.
+pub fn effective_required_per_day(med: &Medication) -> Option<u32> {
+    let freq_req = med.frequency.required_per_day()?;
+    if !med.schedule.is_empty() {
+        Some((med.schedule.len() as u32).max(freq_req))
+    } else {
+        Some(freq_req)
+    }
+}
+
+/// Shared date-scoped course eligibility predicate across `med due`, `med status`, and `context`.
+///
+/// Policy: inclusive start date (`started_date <= query_date`), exclusive stop date
+/// (`stopped_date.is_none() || query_date < stopped_date`).
+pub fn is_med_eligible_on_date(med: &Medication, query_date: NaiveDate, tz: &AppTz) -> bool {
+    let started_date = tz.date_of(med.started_at);
+    if query_date < started_date {
+        return false;
+    }
+    if let Some(stopped) = med.stopped_at {
+        let stopped_date = tz.date_of(stopped);
+        if query_date >= stopped_date {
+            return false;
+        }
+    }
+    true
+}
+
+/// Determine whether a logged metric dose belongs to a specific medication course,
+/// preventing doses from a prior stopped course from satisfying a restarted course.
+pub fn dose_belongs_to_course(
+    med: &Medication,
+    m: &Metric,
+    all_courses: &[Medication],
+    tz: &AppTz,
+) -> bool {
+    if m.metric_type != med.name || m.category != Category::Medication || m.source != "med_take" {
+        return false;
+    }
+    if tz.date_of(m.timestamp) < tz.date_of(med.started_at) {
+        return false;
+    }
+    if let Some(stop_ts) = med.stopped_at
+        && m.timestamp > stop_ts
+    {
+        return false;
+    }
+    // Exclude doses that occurred at or before any prior stopped course's stop timestamp.
+    for other in all_courses {
+        if other.id != med.id
+            && other.name == med.name
+            && other.created_at <= med.created_at
+            && let Some(prev_stop) = other.stopped_at
+            && m.timestamp <= prev_stop
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Evaluate a day's doses against a medication's schedule & daily requirement.
+///
+/// Rules:
+/// - Explicitly slot-tagged doses (any tag matching a slot in `med.schedule`, case-insensitive)
+///   satisfy that slot **at most once**. Duplicate doses for an already-satisfied slot do NOT
+///   clear other open slots.
+/// - Only genuinely untagged doses (`tags.is_empty()`) fall back to open scheduled slots.
+pub fn evaluate_day_schedule(med: &Medication, takes: &[&Metric]) -> DayScheduleEval {
+    let required = effective_required_per_day(med).unwrap_or(1);
+    let taken_total = takes.len() as u32;
+
+    if med.schedule.is_empty() {
+        let remaining_doses = required.saturating_sub(taken_total);
+        return DayScheduleEval {
+            required,
+            taken_total,
+            effective_taken: taken_total,
+            due_slots: Vec::new(),
+            remaining_doses,
+            adherent: remaining_doses == 0,
+        };
+    }
+
+    let mut remaining_slots = med.schedule.clone();
+    let mut satisfied_slots = 0u32;
+    let mut untagged_takes = 0u32;
+
+    for take in takes {
+        let matching_slot_tags: Vec<String> = take
+            .tags
+            .iter()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| med.schedule.iter().any(|s| s == t))
+            .collect();
+
+        if !matching_slot_tags.is_empty() {
+            // Explicitly tagged with one or more scheduled slot names: satisfy at most one open slot.
+            for slot_tag in matching_slot_tags {
+                if let Some(pos) = remaining_slots.iter().position(|s| s == &slot_tag) {
+                    remaining_slots.remove(pos);
+                    satisfied_slots += 1;
+                    break;
+                }
+            }
+        } else if take.tags.is_empty() {
+            // Only genuinely untagged doses fall back to remaining open slots.
+            untagged_takes += 1;
+        }
+    }
+
+    let drop_n = (untagged_takes as usize).min(remaining_slots.len());
+    remaining_slots.drain(0..drop_n);
+    satisfied_slots += drop_n as u32;
+    let extra_untagged = untagged_takes - drop_n as u32;
+    let effective_taken = satisfied_slots + extra_untagged;
+
+    let remaining_doses =
+        (remaining_slots.len() as u32).max(required.saturating_sub(effective_taken));
+
+    DayScheduleEval {
+        required,
+        taken_total,
+        effective_taken,
+        due_slots: remaining_slots,
+        remaining_doses,
+        adherent: remaining_doses == 0,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -177,6 +334,7 @@ pub fn add_medication_with_options(
     }
 
     if let Some(d) = params.started {
+        validate_supported_date(d)?;
         med.started_at = tz.local_date_to_utc_noon(d);
     }
 
@@ -268,7 +426,13 @@ pub fn take_medication(
     date: Option<NaiveDate>,
 ) -> Result<(Metric, Medication)> {
     let tz = config.resolve_tz()?;
-    let ts = date.map(|d| tz.local_date_to_utc_noon(d));
+    let ts = match date {
+        Some(d) => {
+            validate_supported_date(d)?;
+            Some(tz.local_date_to_utc_noon(d))
+        }
+        None => None,
+    };
     take_medication_with_timestamp(db, config, name, dose_override, note, tags, ts)
 }
 
@@ -337,14 +501,9 @@ pub fn take_medication_with_timestamp(
         source: "med_take".to_string(),
     };
 
-    db.insert_metric(&metric)?;
-
-    // Decrement stock if tracked (clamped at 0)
-    if let Some(current_stock) = medication.stock {
-        let new_stock = (current_stock - 1).max(0);
-        db.update_medication_stock(&medication.id, new_stock)?;
-        medication.stock = Some(new_stock);
-    }
+    // Execute dose insert + atomic relative stock decrement inside one SQLite transaction.
+    let committed_stock = db.record_med_take_atomic(&metric, &medication.id)?;
+    medication.stock = committed_stock;
 
     Ok((metric, medication))
 }
@@ -370,9 +529,13 @@ pub fn stop_medication_in_tz(
     date: Option<NaiveDate>,
     tz: &AppTz,
 ) -> Result<bool> {
-    let stopped_at = date
-        .map(|d| tz.local_date_to_utc_noon(d))
-        .unwrap_or_else(Utc::now);
+    let stopped_at = match date {
+        Some(d) => {
+            validate_supported_date(d)?;
+            tz.local_date_to_utc_noon(d)
+        }
+        None => Utc::now(),
+    };
 
     db.stop_medication(name, stopped_at, reason)
 }
@@ -398,6 +561,7 @@ pub fn due_medications(
 ) -> Result<(NaiveDate, Vec<DueMedication>)> {
     let tz = config.resolve_tz()?;
     let target_date = date.unwrap_or_else(|| tz.today());
+    validate_supported_date(target_date)?;
     let due = due_medications_in_tz(db, target_date, &tz)?;
     Ok((target_date, due))
 }
@@ -407,35 +571,32 @@ pub fn due_medications_in_tz(
     date: NaiveDate,
     tz: &AppTz,
 ) -> Result<Vec<DueMedication>> {
-    let meds = db.list_medications(false)?;
-    if meds.is_empty() {
+    validate_supported_date(date)?;
+    // Load all courses (including stopped) so date-scoped historical queries evaluate
+    // medications that were active on `date`.
+    let all_meds = db.list_medications(true)?;
+    if all_meds.is_empty() {
         return Ok(Vec::new());
     }
 
     let day_entries = db.query_by_date_in_tz(date, tz)?;
     let mut due = Vec::new();
 
-    for med in &meds {
+    for med in &all_meds {
         if med.frequency == Frequency::AsNeeded {
             continue;
         }
-        let started_date = tz.date_of(med.started_at);
-        if date < started_date {
-            continue;
-        }
-        if let Some(stopped) = med.stopped_at
-            && date > tz.date_of(stopped)
-        {
+        if !is_med_eligible_on_date(med, date, tz) {
             continue;
         }
 
         if med.frequency == Frequency::Weekly {
             let weekday = date.weekday().num_days_from_monday();
-            let week_start = date - chrono::Duration::days(weekday as i64);
+            let week_start = checked_sub_days(date, weekday, "week")?;
             let week_entries = db.query_by_date_range_in_tz(week_start, date, tz)?;
             let taken_week = week_entries
                 .iter()
-                .filter(|m| m.metric_type == med.name && m.source == "med_take")
+                .filter(|m| dose_belongs_to_course(med, m, &all_meds, tz))
                 .count() as u32;
             if taken_week < 1 {
                 due.push(DueMedication {
@@ -458,46 +619,15 @@ pub fn due_medications_in_tz(
             continue;
         }
 
-        let required_today = if !med.schedule.is_empty() {
-            (med.schedule.len() as u32).max(med.frequency.required_per_day().unwrap_or(1))
-        } else {
-            med.frequency.required_per_day().unwrap_or(1)
-        };
-
         let med_takes: Vec<&Metric> = day_entries
             .iter()
-            .filter(|m| m.metric_type == med.name && m.source == "med_take")
+            .filter(|m| dose_belongs_to_course(med, m, &all_meds, tz))
             .collect();
-        let taken_today = med_takes.len() as u32;
+        let eval = evaluate_day_schedule(med, &med_takes);
 
-        if taken_today >= required_today {
+        if eval.adherent {
             continue;
         }
-
-        // Compute remaining schedule slots: match tagged slots first, then consume remaining in order.
-        let due_slots = if !med.schedule.is_empty() {
-            let mut remaining_slots = med.schedule.clone();
-            let mut untagged_takes = 0usize;
-            for take in &med_takes {
-                let mut matched = false;
-                for tag in &take.tags {
-                    let t_lower = tag.to_lowercase();
-                    if let Some(pos) = remaining_slots.iter().position(|s| s == &t_lower) {
-                        remaining_slots.remove(pos);
-                        matched = true;
-                        break;
-                    }
-                }
-                if !matched {
-                    untagged_takes += 1;
-                }
-            }
-            let drop_n = untagged_takes.min(remaining_slots.len());
-            remaining_slots.drain(0..drop_n);
-            remaining_slots
-        } else {
-            Vec::new()
-        };
 
         due.push(DueMedication {
             name: med.name.clone(),
@@ -505,11 +635,11 @@ pub fn due_medications_in_tz(
             route: med.route.to_string(),
             frequency: med.frequency.to_string(),
             schedule: med.schedule.clone(),
-            due_slots,
+            due_slots: eval.due_slots,
             timing: med.timing.map(|t| t.to_string()),
-            required_today,
-            taken_today,
-            remaining_doses: required_today - taken_today,
+            required_today: eval.required,
+            taken_today: eval.effective_taken,
+            remaining_doses: eval.remaining_doses,
             stock: med.stock,
             refill_at: med.refill_at,
             low_stock: med.is_low_stock(),
@@ -539,6 +669,26 @@ pub fn adherence_status_in_tz(
     last_days: u32,
     tz: &AppTz,
 ) -> Result<Vec<MedStatus>> {
+    adherence_status_for_date_in_tz(db, name, last_days, tz.today(), tz)
+}
+
+pub fn adherence_status_for_date_in_tz(
+    db: &Database,
+    name: Option<&str>,
+    last_days: u32,
+    today: NaiveDate,
+    tz: &AppTz,
+) -> Result<Vec<MedStatus>> {
+    validate_supported_date(today)?;
+    if last_days > MAX_LOOKBACK_DAYS {
+        bail!(
+            "--last value {} is out of range (maximum supported: {} days)",
+            last_days,
+            MAX_LOOKBACK_DAYS
+        );
+    }
+
+    let all_courses = db.list_medications(true)?;
     let meds = if let Some(n) = name {
         match db.get_medication_by_name(n)? {
             Some(m) => vec![m],
@@ -552,39 +702,40 @@ pub fn adherence_status_in_tz(
     };
 
     let single_med = name.is_some();
-    let today = tz.today();
     let today_entries = db.query_by_date_in_tz(today, tz)?;
 
     let mut results = Vec::new();
     for med in &meds {
-        let required_per_day = med.frequency.required_per_day();
         let is_as_needed = med.frequency == Frequency::AsNeeded;
         let is_weekly = med.frequency == Frequency::Weekly;
+        let eligible_today = is_med_eligible_on_date(med, today, tz);
 
-        let taken_today = today_entries
+        let today_takes: Vec<&Metric> = today_entries
             .iter()
-            .filter(|m| m.metric_type == med.name && m.source == "med_take")
-            .count() as u32;
+            .filter(|m| dose_belongs_to_course(med, m, &all_courses, tz))
+            .collect();
 
-        let required_today = if is_weekly || is_as_needed {
-            None
-        } else {
-            required_per_day
-        };
-
-        let adherent_today = if is_as_needed {
-            None
+        let (required_today, taken_today, adherent_today) = if is_as_needed {
+            (None, today_takes.len() as u32, None)
+        } else if !eligible_today {
+            // Future-start or already-stopped medication is NOT eligible/missed today.
+            (None, 0, None)
         } else if is_weekly {
             let weekday = today.weekday().num_days_from_monday();
-            let week_start = today - chrono::Duration::days(weekday as i64);
+            let week_start = checked_sub_days(today, weekday, "week")?;
             let week_entries = db.query_by_date_range_in_tz(week_start, today, tz)?;
             let taken_this_week = week_entries
                 .iter()
-                .filter(|m| m.metric_type == med.name && m.source == "med_take")
-                .count();
-            Some(taken_this_week >= 1)
+                .filter(|m| dose_belongs_to_course(med, m, &all_courses, tz))
+                .count() as u32;
+            (None, today_takes.len() as u32, Some(taken_this_week >= 1))
         } else {
-            Some(taken_today >= required_per_day.unwrap_or(0))
+            let eval = evaluate_day_schedule(med, &today_takes);
+            (
+                Some(eval.required),
+                eval.effective_taken,
+                Some(eval.adherent),
+            )
         };
 
         let (streak_days, adherence_7d, adherence_30d, adherence_history) = if is_as_needed {
@@ -596,42 +747,40 @@ pub fn adherence_status_in_tz(
             let mut streak = 0u32;
             if is_weekly {
                 let weekday = today.weekday().num_days_from_monday();
-                let mut week_start = today - chrono::Duration::days(weekday as i64);
+                let mut week_start = checked_sub_days(today, weekday, "week")?;
                 loop {
-                    if week_start < started_date - chrono::Duration::days(6) {
+                    let week_end = checked_add_days_i64(week_start, 6)?;
+                    if !week_has_eligible_day(week_start, week_end, started_date, stopped_date) {
                         break;
                     }
-                    if let Some(sd) = stopped_date
-                        && week_start > sd
-                    {
-                        break;
-                    }
-                    let week_end = week_start + chrono::Duration::days(6);
                     let entries = db.query_by_date_range_in_tz(week_start, week_end, tz)?;
                     let taken = entries
                         .iter()
-                        .filter(|m| m.metric_type == med.name && m.source == "med_take")
+                        .filter(|m| dose_belongs_to_course(med, m, &all_courses, tz))
                         .count();
                     if taken >= 1 {
                         streak += 1;
                     } else {
                         break;
                     }
-                    week_start -= chrono::Duration::days(7);
+                    match checked_add_days_i64(week_start, -7) {
+                        Ok(prev) => week_start = prev,
+                        Err(_) => break,
+                    }
                 }
             } else {
-                for i in 0.. {
-                    let day = today - chrono::Duration::days(i);
+                for i in 0..=MAX_LOOKBACK_DAYS {
+                    let Ok(day) = checked_sub_days(today, i, "streak") else {
+                        break;
+                    };
                     if day < started_date {
                         break;
                     }
-                    if let Some(sd) = stopped_date
-                        && day > sd
-                    {
+                    if !is_med_eligible_on_date(med, day, tz) {
                         break;
                     }
-                    let day_adherent = check_day_adherent(db, &med.name, day, &med.frequency, tz)?;
-                    if day_adherent {
+                    let eval = eval_day_for_med(db, med, &all_courses, day, tz)?;
+                    if eval.adherent {
                         streak += 1;
                     } else {
                         break;
@@ -639,28 +788,10 @@ pub fn adherence_status_in_tz(
                 }
             }
 
-            let adh_7d = compute_adherence_window(
-                db,
-                &med.name,
-                &med.frequency,
-                today,
-                7,
-                started_date,
-                stopped_date,
-                tz,
-            )?;
+            let adh_7d = compute_adherence_window(db, med, &all_courses, today, 7, tz)?;
 
             let adh_30d = if single_med {
-                compute_adherence_window(
-                    db,
-                    &med.name,
-                    &med.frequency,
-                    today,
-                    30,
-                    started_date,
-                    stopped_date,
-                    tz,
-                )?
+                compute_adherence_window(db, med, &all_courses, today, 30, tz)?
             } else {
                 None
             };
@@ -669,23 +800,22 @@ pub fn adherence_status_in_tz(
                 let mut days = Vec::new();
                 if is_weekly {
                     let weekday = today.weekday().num_days_from_monday();
-                    let current_week_start = today - chrono::Duration::days(weekday as i64);
+                    let current_week_start = checked_sub_days(today, weekday, "week")?;
                     let weeks = last_days.div_ceil(7);
                     for i in 0..weeks {
-                        let ws = current_week_start - chrono::Duration::days(i as i64 * 7);
-                        let we = ws + chrono::Duration::days(6);
+                        let ws =
+                            checked_sub_days(current_week_start, i.saturating_mul(7), "--last")?;
+                        let we = checked_add_days_i64(ws, 6)?;
                         if we < started_date {
                             break;
                         }
-                        if let Some(sd) = stopped_date
-                            && ws > sd
-                        {
+                        if !week_has_eligible_day(ws, we, started_date, stopped_date) {
                             continue;
                         }
                         let entries = db.query_by_date_range_in_tz(ws, we, tz)?;
                         let taken = entries
                             .iter()
-                            .filter(|m| m.metric_type == med.name && m.source == "med_take")
+                            .filter(|m| dose_belongs_to_course(med, m, &all_courses, tz))
                             .count() as u32;
                         days.push(DayAdherence {
                             date: ws,
@@ -696,27 +826,19 @@ pub fn adherence_status_in_tz(
                     }
                 } else {
                     for i in 0..last_days {
-                        let day = today - chrono::Duration::days(i as i64);
+                        let day = checked_sub_days(today, i, "--last")?;
                         if day < started_date {
                             break;
                         }
-                        if let Some(sd) = stopped_date
-                            && day > sd
-                        {
+                        if !is_med_eligible_on_date(med, day, tz) {
                             continue;
                         }
-                        let required = day_required(&med.frequency);
-                        let day_entries = db.query_by_date_in_tz(day, tz)?;
-                        let taken = day_entries
-                            .iter()
-                            .filter(|m| m.metric_type == med.name && m.source == "med_take")
-                            .count() as u32;
-                        let adherent = taken >= required;
+                        let eval = eval_day_for_med(db, med, &all_courses, day, tz)?;
                         days.push(DayAdherence {
                             date: day,
-                            required,
-                            taken,
-                            adherent,
+                            required: eval.required,
+                            taken: eval.effective_taken,
+                            adherent: eval.adherent,
                         });
                     }
                 }
@@ -755,76 +877,71 @@ pub fn adherence_status_in_tz(
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn check_day_adherent(
-    db: &Database,
-    med_name: &str,
-    day: NaiveDate,
-    frequency: &Frequency,
-    tz: &AppTz,
-) -> Result<bool> {
-    let required = frequency.required_per_day().unwrap_or(1);
-    let entries = db.query_by_date_in_tz(day, tz)?;
-    let taken = entries
-        .iter()
-        .filter(|m| m.metric_type == med_name && m.source == "med_take")
-        .count() as u32;
-    Ok(taken >= required)
-}
-
-fn check_week_adherent(
-    db: &Database,
-    med_name: &str,
+fn week_has_eligible_day(
     week_start: NaiveDate,
     week_end: NaiveDate,
-    tz: &AppTz,
-) -> Result<bool> {
-    let entries = db.query_by_date_range_in_tz(week_start, week_end, tz)?;
-    let taken = entries
-        .iter()
-        .filter(|m| m.metric_type == med_name && m.source == "med_take")
-        .count();
-    Ok(taken >= 1)
-}
-
-fn day_required(frequency: &Frequency) -> u32 {
-    frequency.required_per_day().unwrap_or(1)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compute_adherence_window(
-    db: &Database,
-    med_name: &str,
-    frequency: &Frequency,
-    today: NaiveDate,
-    window: u32,
     started_date: NaiveDate,
     stopped_date: Option<NaiveDate>,
+) -> bool {
+    if week_end < started_date {
+        return false;
+    }
+    if let Some(sd) = stopped_date
+        && week_start >= sd
+    {
+        return false;
+    }
+    true
+}
+
+fn eval_day_for_med(
+    db: &Database,
+    med: &Medication,
+    all_courses: &[Medication],
+    day: NaiveDate,
+    tz: &AppTz,
+) -> Result<DayScheduleEval> {
+    let entries = db.query_by_date_in_tz(day, tz)?;
+    let takes: Vec<&Metric> = entries
+        .iter()
+        .filter(|m| dose_belongs_to_course(med, m, all_courses, tz))
+        .collect();
+    Ok(evaluate_day_schedule(med, &takes))
+}
+
+fn compute_adherence_window(
+    db: &Database,
+    med: &Medication,
+    all_courses: &[Medication],
+    today: NaiveDate,
+    window: u32,
     tz: &AppTz,
 ) -> Result<Option<f64>> {
-    let mut eligible = 0u32;
-    let mut adherent_count = 0u32;
+    let started_date = tz.date_of(med.started_at);
+    let stopped_date = med.stopped_at.map(|t| tz.date_of(t));
 
-    if *frequency == Frequency::Weekly {
+    if med.frequency == Frequency::Weekly {
+        let mut eligible = 0u32;
+        let mut adherent_count = 0u32;
         let weekday = today.weekday().num_days_from_monday();
-        let current_week_start = today - chrono::Duration::days(weekday as i64);
+        let current_week_start = checked_sub_days(today, weekday, "week")?;
         let weeks = window.div_ceil(7);
         for i in 0..weeks {
-            let week_start = current_week_start - chrono::Duration::days(i as i64 * 7);
-            let week_end = week_start + chrono::Duration::days(6);
-            if week_end < started_date {
-                continue;
-            }
-            if let Some(sd) = stopped_date
-                && week_start > sd
-            {
+            let week_start = checked_sub_days(current_week_start, i.saturating_mul(7), "window")?;
+            let week_end = checked_add_days_i64(week_start, 6)?;
+            if !week_has_eligible_day(week_start, week_end, started_date, stopped_date) {
                 continue;
             }
             eligible += 1;
-            if check_week_adherent(db, med_name, week_start, week_end, tz)? {
+            let entries = db.query_by_date_range_in_tz(week_start, week_end, tz)?;
+            let taken = entries
+                .iter()
+                .filter(|m| dose_belongs_to_course(med, m, all_courses, tz))
+                .count();
+            if taken >= 1 {
                 adherent_count += 1;
             }
         }
-
         return if eligible == 0 {
             Ok(None)
         } else {
@@ -832,25 +949,22 @@ fn compute_adherence_window(
         };
     }
 
+    let mut total_required = 0u64;
+    let mut total_satisfied = 0u64;
+
     for i in 0..window {
-        let day = today - chrono::Duration::days(i as i64);
-        if day < started_date {
+        let day = checked_sub_days(today, i, "window")?;
+        if !is_med_eligible_on_date(med, day, tz) {
             continue;
         }
-        if let Some(sd) = stopped_date
-            && day > sd
-        {
-            continue;
-        }
-        eligible += 1;
-        if check_day_adherent(db, med_name, day, frequency, tz)? {
-            adherent_count += 1;
-        }
+        let eval = eval_day_for_med(db, med, all_courses, day, tz)?;
+        total_required += u64::from(eval.required);
+        total_satisfied += u64::from(eval.effective_taken.min(eval.required));
     }
 
-    if eligible == 0 {
+    if total_required == 0 {
         Ok(None)
     } else {
-        Ok(Some(f64::from(adherent_count) / f64::from(eligible)))
+        Ok(Some(total_satisfied as f64 / total_required as f64))
     }
 }

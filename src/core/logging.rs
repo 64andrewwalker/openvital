@@ -2,6 +2,7 @@ use anyhow::{Result, bail};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
 
+use crate::core::tz::validate_supported_date;
 use crate::db::Database;
 use crate::models::config::Config;
 use crate::models::metric::Metric;
@@ -24,6 +25,22 @@ pub struct EditLogParams<'a> {
     pub date: Option<&'a str>,
 }
 
+/// Stock reconciliation metadata when deleting a medication dose entry.
+#[derive(Debug, Clone, Serialize)]
+pub struct StockRestored {
+    pub medication: String,
+    pub remaining_stock: i64,
+}
+
+/// Result of `log delete`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DeleteLogResult {
+    pub id: String,
+    pub deleted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stock_restored: Option<StockRestored>,
+}
+
 /// Result of `log purge`.
 #[derive(Debug, Serialize)]
 pub struct PurgeResult {
@@ -41,6 +58,9 @@ pub fn log_metric_with_timestamp(
     entry: LogEntry<'_>,
     timestamp_override: Option<DateTime<Utc>>,
 ) -> Result<Metric> {
+    if !entry.value.is_finite() {
+        bail!("metric value must be a finite number");
+    }
     let tz = config.resolve_tz()?;
     let resolved = config.resolve_alias(entry.metric_type);
     let mut m = Metric::new(resolved, entry.value);
@@ -60,6 +80,7 @@ pub fn log_metric_with_timestamp(
     if let Some(ts) = timestamp_override {
         m.timestamp = ts;
     } else if let Some(d) = entry.date {
+        validate_supported_date(d)?;
         m.timestamp = tz.local_date_to_utc_noon(d);
     }
     db.insert_metric(&m)?;
@@ -84,6 +105,9 @@ pub fn edit_metric(
         .ok_or_else(|| anyhow::anyhow!("log entry not found: {}", id))?;
 
     if let Some(raw_val) = params.value {
+        if !raw_val.is_finite() {
+            bail!("--value must be a finite number");
+        }
         m.value = crate::core::units::from_input(raw_val, &m.metric_type, &config.units);
     }
     if let Some(note) = params.note {
@@ -108,11 +132,27 @@ pub fn edit_metric(
     Ok(m)
 }
 
+/// Delete a single metric entry by ID, reconciling medication stock atomically if it was a
+/// medication dose row (`category = 'medication'`). Errors cleanly if not found.
+pub fn delete_metric_with_reconcile(db: &Database, id: &str) -> Result<DeleteLogResult> {
+    let Some(res) = db.delete_metric_reconcile_stock(id)? else {
+        bail!("log entry not found: {}", id);
+    };
+    Ok(DeleteLogResult {
+        id: id.to_string(),
+        deleted: true,
+        stock_restored: res
+            .restored_stock
+            .map(|(medication, remaining_stock)| StockRestored {
+                medication,
+                remaining_stock,
+            }),
+    })
+}
+
 /// Delete a single metric entry by ID. Errors cleanly if not found.
 pub fn delete_metric(db: &Database, id: &str) -> Result<()> {
-    if !db.delete_metric(id)? {
-        bail!("log entry not found: {}", id);
-    }
+    delete_metric_with_reconcile(db, id)?;
     Ok(())
 }
 
@@ -124,6 +164,7 @@ pub fn purge_metrics(
     before: NaiveDate,
     confirmed: bool,
 ) -> Result<PurgeResult> {
+    validate_supported_date(before)?;
     let tz = config.resolve_tz()?;
     if !confirmed {
         let matched = db.count_metrics_before(before, &tz)?;

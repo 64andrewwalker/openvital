@@ -146,12 +146,18 @@ pub fn run_batch(batch_input: &str, human_flag: bool) -> Result<()> {
 
 pub fn run_delete(id: &str, human_flag: bool) -> Result<()> {
     let db = Database::open(&Config::db_path())?;
-    openvital::core::logging::delete_metric(&db, id)?;
+    let res = openvital::core::logging::delete_metric_with_reconcile(&db, id)?;
 
     if human_flag {
-        println!("Deleted log entry: {}", id);
+        println!("Deleted log entry: {}", res.id);
+        if let Some(ref sr) = res.stock_restored {
+            println!(
+                "  Reconciled stock for {}: {} remaining",
+                sr.medication, sr.remaining_stock
+            );
+        }
     } else {
-        let out = output::success("log_delete", json!({ "id": id, "deleted": true }));
+        let out = output::success("log_delete", serde_json::to_value(&res)?);
         println!("{}", serde_json::to_string(&out)?);
     }
     Ok(())

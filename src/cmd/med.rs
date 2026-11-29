@@ -368,15 +368,29 @@ pub fn run_remove(name: &str, yes: bool, human: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn run_status(name: Option<&str>, last: u32, human: bool) -> Result<()> {
+pub fn run_status(
+    name: Option<&str>,
+    last: u32,
+    date_str: Option<&str>,
+    human: bool,
+) -> Result<()> {
     let config = Config::load()?;
     let tz = config.resolve_tz()?;
     let resolved = name.map(|n| config.resolve_alias(n));
     let db = Database::open(&Config::db_path())?;
 
-    let statuses =
-        openvital::core::med::adherence_status_in_tz(&db, resolved.as_deref(), last, &tz)?;
-    let today = tz.today();
+    let today = match date_str {
+        Some(s) => tz.parse_date(s)?,
+        None => tz.today(),
+    };
+
+    let statuses = openvital::core::med::adherence_status_for_date_in_tz(
+        &db,
+        resolved.as_deref(),
+        last,
+        today,
+        &tz,
+    )?;
 
     if human {
         println!(

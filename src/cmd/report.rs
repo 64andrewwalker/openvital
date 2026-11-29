@@ -30,9 +30,9 @@ pub fn run(
             "  Days with entries: {} | Total entries: {}",
             result.days_with_entries, result.total_entries
         );
-        if result.metrics.is_empty() {
+        if !result.has_data {
             println!("\n  No data in this period.");
-        } else {
+        } else if !result.metrics.is_empty() {
             println!();
             for s in &result.metrics {
                 let (avg, _) =
@@ -81,7 +81,7 @@ fn resolve_range(
 
     match period.unwrap_or("week") {
         "week" => {
-            let from = today - chrono::Duration::days(6);
+            let from = openvital::core::tz::checked_sub_days(today, 6, "period")?;
             Ok((from, today))
         }
         "month" => {
@@ -92,12 +92,19 @@ fn resolve_range(
                     let mon: u32 = parts[1].parse()?;
                     let first = NaiveDate::from_ymd_opt(year, mon, 1)
                         .ok_or_else(|| anyhow::anyhow!("invalid month: {}", m))?;
-                    let last = if mon == 12 {
-                        NaiveDate::from_ymd_opt(year + 1, 1, 1).unwrap() - chrono::Duration::days(1)
+                    openvital::core::tz::validate_supported_date(first)?;
+                    let next_month = if mon == 12 {
+                        NaiveDate::from_ymd_opt(
+                            year.checked_add(1)
+                                .ok_or_else(|| anyhow::anyhow!("invalid month: {}", m))?,
+                            1,
+                            1,
+                        )
                     } else {
-                        NaiveDate::from_ymd_opt(year, mon + 1, 1).unwrap()
-                            - chrono::Duration::days(1)
-                    };
+                        NaiveDate::from_ymd_opt(year, mon + 1, 1)
+                    }
+                    .ok_or_else(|| anyhow::anyhow!("invalid month: {}", m))?;
+                    let last = openvital::core::tz::checked_sub_days(next_month, 1, "month")?;
                     Ok((first, last))
                 } else {
                     anyhow::bail!("invalid month format: {} (expected YYYY-MM)", m)

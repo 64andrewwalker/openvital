@@ -1,20 +1,34 @@
 use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
-use chrono::{Duration, NaiveDate};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
 
 use crate::core::anomaly;
 use crate::core::meal::{self, MealSummary};
 use crate::core::med::DueMedication;
 use crate::core::status;
-use crate::core::tz::AppTz;
+use crate::core::tz::{AppTz, checked_sub_days, validate_supported_date};
 use crate::db::Database;
 use crate::models::anomaly::{Anomaly, Threshold};
 use crate::models::config::{Config, Profile};
-use crate::models::note::Note;
+use crate::models::note::{Note, NoteCategory};
 
 const CONTEXT_RECENT_NOTES_LIMIT: usize = 10;
+const CONTEXT_NOTE_MAX_CHARS: usize = 280;
+const CONTEXT_NOTES_MAX_BYTES: usize = 3072;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextNote {
+    pub id: String,
+    pub timestamp: DateTime<Utc>,
+    pub category: NoteCategory,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
 
 #[derive(Debug, Serialize)]
 pub struct ContextResult {
@@ -27,7 +41,9 @@ pub struct ContextResult {
     pub nutrition: MealSummary,
     pub goals: Vec<GoalContext>,
     pub medications: Option<MedicationContext>,
-    pub notes: Vec<Note>,
+    pub notes: Vec<ContextNote>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notes_truncated: bool,
     pub streaks: status::Streaks,
     pub alerts: Vec<AlertItem>,
     pub anomalies: Vec<Anomaly>,
@@ -134,7 +150,8 @@ pub fn compute_for_date(
     today: NaiveDate,
     tz: &AppTz,
 ) -> Result<ContextResult> {
-    let start_date = today - Duration::days(days as i64);
+    validate_supported_date(today)?;
+    let start_date = checked_sub_days(today, days, "--days")?;
     let now = chrono::Utc::now();
 
     // 1. Get all distinct metric types
@@ -233,86 +250,103 @@ pub fn compute_for_date(
 
     // 5. Medications (+ due today + stock alerts)
     let mut alerts = Vec::new();
-    let medications = match crate::core::med::adherence_status_in_tz(db, None, 7, tz) {
-        Ok(med_statuses) if !med_statuses.is_empty() => {
-            let active_count = med_statuses.len();
-            let total_scheduled: usize = med_statuses
-                .iter()
-                .filter(|s| s.adherent_today.is_some())
-                .count();
-            let adherent_count: usize = med_statuses
-                .iter()
-                .filter(|s| s.adherent_today == Some(true))
-                .count();
-            let adherence_today = if total_scheduled > 0 {
-                adherent_count as f64 / total_scheduled as f64
-            } else {
-                1.0
-            };
+    let medications =
+        match crate::core::med::adherence_status_for_date_in_tz(db, None, 7, today, tz) {
+            Ok(med_statuses) if !med_statuses.is_empty() => {
+                let active_count = med_statuses.len();
+                let mut scheduled_ratios: Vec<f64> = Vec::new();
+                let mut adherent_count = 0usize;
 
-            let adherence_values: Vec<f64> =
-                med_statuses.iter().filter_map(|s| s.adherence_7d).collect();
-            let adherence_7d = if adherence_values.is_empty() {
-                None
-            } else {
-                Some(adherence_values.iter().sum::<f64>() / adherence_values.len() as f64)
-            };
-
-            for s in &med_statuses {
-                if s.low_stock
-                    && let (Some(stock), Some(refill_at)) = (s.stock, s.refill_at)
-                {
-                    alerts.push(AlertItem {
-                        alert_type: "med_refill".to_string(),
-                        message: format!(
-                            "Low stock for {}: {} remaining (refill threshold: {})",
-                            s.name, stock, refill_at
-                        ),
-                    });
+                for s in &med_statuses {
+                    if let Some(adh) = s.adherent_today {
+                        if adh {
+                            adherent_count += 1;
+                        }
+                        let ratio = if let Some(req) = s.required_today {
+                            if req > 0 {
+                                f64::from(s.taken_today.min(req)) / f64::from(req)
+                            } else {
+                                1.0
+                            }
+                        } else if adh {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        scheduled_ratios.push(ratio);
+                    }
                 }
-            }
 
-            let meds: Vec<MedBrief> = med_statuses
-                .iter()
-                .map(|s| MedBrief {
-                    name: s.name.clone(),
-                    adherent_today: s.adherent_today,
-                    adherence_7d: s.adherence_7d,
-                    streak: s.streak_days,
-                    schedule: s.schedule.clone(),
-                    timing: s.timing.clone(),
-                    stock: s.stock,
-                    refill_at: s.refill_at,
-                    low_stock: s.low_stock,
+                let total_scheduled = scheduled_ratios.len();
+                let adherence_today = if total_scheduled > 0 {
+                    scheduled_ratios.iter().sum::<f64>() / total_scheduled as f64
+                } else {
+                    1.0
+                };
+
+                let adherence_values: Vec<f64> =
+                    med_statuses.iter().filter_map(|s| s.adherence_7d).collect();
+                let adherence_7d = if adherence_values.is_empty() {
+                    None
+                } else {
+                    Some(adherence_values.iter().sum::<f64>() / adherence_values.len() as f64)
+                };
+
+                for s in &med_statuses {
+                    if s.low_stock
+                        && let (Some(stock), Some(refill_at)) = (s.stock, s.refill_at)
+                    {
+                        alerts.push(AlertItem {
+                            alert_type: "med_refill".to_string(),
+                            message: format!(
+                                "Low stock for {}: {} remaining (refill threshold: {})",
+                                s.name, stock, refill_at
+                            ),
+                        });
+                    }
+                }
+
+                let meds: Vec<MedBrief> = med_statuses
+                    .iter()
+                    .map(|s| MedBrief {
+                        name: s.name.clone(),
+                        adherent_today: s.adherent_today,
+                        adherence_7d: s.adherence_7d,
+                        streak: s.streak_days,
+                        schedule: s.schedule.clone(),
+                        timing: s.timing.clone(),
+                        stock: s.stock,
+                        refill_at: s.refill_at,
+                        low_stock: s.low_stock,
+                    })
+                    .collect();
+
+                let due = crate::core::med::due_medications_in_tz(db, today, tz)?;
+
+                let summary = format!(
+                    "{} active medication(s). {}/{} taken today.{}",
+                    active_count,
+                    adherent_count,
+                    total_scheduled,
+                    adherence_7d
+                        .map(|a| format!(" {:.0}% adherence (7d).", a * 100.0))
+                        .unwrap_or_default()
+                );
+
+                Some(MedicationContext {
+                    active_count,
+                    adherence_today,
+                    adherence_7d,
+                    medications: meds,
+                    due,
+                    summary,
                 })
-                .collect();
+            }
+            _ => None,
+        };
 
-            let due = crate::core::med::due_medications_in_tz(db, today, tz)?;
-
-            let summary = format!(
-                "{} active medication(s). {}/{} taken today.{}",
-                active_count,
-                adherent_count,
-                total_scheduled,
-                adherence_7d
-                    .map(|a| format!(" {:.0}% adherence (7d).", a * 100.0))
-                    .unwrap_or_default()
-            );
-
-            Some(MedicationContext {
-                active_count,
-                adherence_today,
-                adherence_7d,
-                medications: meds,
-                due,
-                summary,
-            })
-        }
-        _ => None,
-    };
-
-    // 6. Recent notes (last `days` days, capped at 10 most recent)
-    let notes = db.query_notes_in_tz(
+    // 6. Recent notes (last `days` days, capped at 10 most recent, 280 chars/note, 3 KB total budget)
+    let raw_notes = db.query_notes_in_tz(
         Some(start_date),
         Some(today),
         None,
@@ -320,6 +354,7 @@ pub fn compute_for_date(
         Some(CONTEXT_RECENT_NOTES_LIMIT),
         tz,
     )?;
+    let (notes, notes_truncated) = apply_notes_budget(raw_notes);
 
     // 7. Streaks
     let streaks = status::compute_streaks_in_tz(db, today, tz)?;
@@ -394,10 +429,60 @@ pub fn compute_for_date(
         goals,
         medications,
         notes,
+        notes_truncated,
         streaks,
         alerts,
         anomalies,
     })
+}
+
+fn truncate_excerpt(text: &str, max_chars: usize, max_bytes: usize) -> (String, bool) {
+    if text.chars().count() <= max_chars && text.len() <= max_bytes {
+        return (text.to_string(), false);
+    }
+    let ellipsis = "...";
+    let char_budget = max_chars.saturating_sub(ellipsis.len());
+    let byte_budget = max_bytes.saturating_sub(ellipsis.len());
+
+    let mut out = String::new();
+    for (idx, ch) in text.chars().enumerate() {
+        if idx >= char_budget || out.len() + ch.len_utf8() > byte_budget {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push_str(ellipsis);
+    (out, true)
+}
+
+fn apply_notes_budget(raw_notes: Vec<Note>) -> (Vec<ContextNote>, bool) {
+    let mut out = Vec::with_capacity(raw_notes.len());
+    let mut used_bytes = 0usize;
+    let mut any_truncated = false;
+
+    for n in raw_notes {
+        let remaining_bytes = CONTEXT_NOTES_MAX_BYTES.saturating_sub(used_bytes);
+        if remaining_bytes < 16 {
+            any_truncated = true;
+            break;
+        }
+        let (excerpt, truncated) =
+            truncate_excerpt(&n.text, CONTEXT_NOTE_MAX_CHARS, remaining_bytes);
+        used_bytes += excerpt.len();
+        if truncated {
+            any_truncated = true;
+        }
+        out.push(ContextNote {
+            id: n.id,
+            timestamp: n.timestamp,
+            category: n.category,
+            text: excerpt,
+            tags: n.tags,
+            truncated,
+        });
+    }
+
+    (out, any_truncated)
 }
 
 fn compute_windowed_trend(entries: &[crate::models::metric::Metric], tz: &AppTz) -> TrendInfo {
@@ -486,7 +571,7 @@ fn generate_top_summary(
     nutrition: &MealSummary,
     goals: &[GoalContext],
     medications: &Option<MedicationContext>,
-    notes: &[Note],
+    notes: &[ContextNote],
     streaks: &status::Streaks,
     anomalies: &[Anomaly],
 ) -> String {

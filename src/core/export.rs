@@ -2,18 +2,32 @@ use anyhow::Result;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::Deserialize;
 
+use crate::core::tz::AppTz;
 use crate::db::Database;
 use crate::models::med::Medication;
 use crate::models::metric::{Category, Metric, default_unit};
 
-/// Export metrics to CSV format.
+/// Export metrics to CSV format (system local timezone for date bounds).
 pub fn to_csv(
     db: &Database,
     metric_type: Option<&str>,
     from: Option<NaiveDate>,
     to: Option<NaiveDate>,
 ) -> Result<String> {
-    let entries = db.query_all(metric_type, from, to)?;
+    let tz = AppTz::system_local();
+    to_csv_in_tz(db, metric_type, from, to, &tz)
+}
+
+/// Export metrics to CSV format, evaluating `from`/`to` calendar dates in `tz`
+/// while preserving UTC RFC3339 timestamps in the output.
+pub fn to_csv_in_tz(
+    db: &Database,
+    metric_type: Option<&str>,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+    tz: &AppTz,
+) -> Result<String> {
+    let entries = db.query_all_in_tz(metric_type, from, to, tz)?;
     let mut out = String::from("timestamp,type,value,unit,note,tags,source\n");
     for e in &entries {
         let note = e.note.as_deref().unwrap_or("");
@@ -36,14 +50,27 @@ pub fn to_csv(
     Ok(out)
 }
 
-/// Export metrics to JSON format (array of metric objects).
+/// Export metrics to JSON format (array of metric objects; system local timezone for date bounds).
 pub fn to_json(
     db: &Database,
     metric_type: Option<&str>,
     from: Option<NaiveDate>,
     to: Option<NaiveDate>,
 ) -> Result<String> {
-    let entries = db.query_all(metric_type, from, to)?;
+    let tz = AppTz::system_local();
+    to_json_in_tz(db, metric_type, from, to, &tz)
+}
+
+/// Export metrics to JSON format, evaluating `from`/`to` calendar dates in `tz`
+/// while preserving UTC RFC3339 timestamps in the output.
+pub fn to_json_in_tz(
+    db: &Database,
+    metric_type: Option<&str>,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+    tz: &AppTz,
+) -> Result<String> {
+    let entries = db.query_all_in_tz(metric_type, from, to, tz)?;
     Ok(serde_json::to_string_pretty(&entries)?)
 }
 
@@ -52,6 +79,8 @@ struct ImportEntry {
     #[serde(rename = "type")]
     metric_type: String,
     value: f64,
+    #[serde(default)]
+    unit: Option<String>,
     #[serde(default)]
     timestamp: Option<String>,
     #[serde(default)]
@@ -67,7 +96,15 @@ pub fn import_json(db: &Database, json_str: &str) -> Result<usize> {
     let entries: Vec<ImportEntry> = serde_json::from_str(json_str)?;
     let mut count = 0;
     for e in entries {
+        if !e.value.is_finite() {
+            anyhow::bail!("imported metric value must be finite");
+        }
         let mut m = Metric::new(e.metric_type.clone(), e.value);
+        if let Some(u) = e.unit
+            && !u.trim().is_empty()
+        {
+            m.unit = u;
+        }
         if let Some(ts) = &e.timestamp {
             m.timestamp = ts.parse::<DateTime<Utc>>()?;
         }
@@ -80,14 +117,27 @@ pub fn import_json(db: &Database, json_str: &str) -> Result<usize> {
     Ok(count)
 }
 
-/// Export metrics and medications to JSON format.
+/// Export metrics and medications to JSON format (system local timezone for date bounds).
 pub fn to_json_with_medications(
     db: &Database,
     metric_type: Option<&str>,
     from: Option<NaiveDate>,
     to: Option<NaiveDate>,
 ) -> Result<String> {
-    let entries = db.query_all(metric_type, from, to)?;
+    let tz = AppTz::system_local();
+    to_json_with_medications_in_tz(db, metric_type, from, to, &tz)
+}
+
+/// Export metrics and medications to JSON format, evaluating `from`/`to` calendar dates in `tz`
+/// while preserving UTC RFC3339 timestamps in the output.
+pub fn to_json_with_medications_in_tz(
+    db: &Database,
+    metric_type: Option<&str>,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+    tz: &AppTz,
+) -> Result<String> {
+    let entries = db.query_all_in_tz(metric_type, from, to, tz)?;
     let medications = db.list_medications(true)?; // include stopped for full export
     let combined = serde_json::json!({
         "metrics": entries,

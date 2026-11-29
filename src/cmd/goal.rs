@@ -17,6 +17,9 @@ pub fn run_set(
     let resolved = config.resolve_alias(metric_type);
     let db = Database::open(&Config::db_path())?;
 
+    if !target_value.is_finite() {
+        anyhow::bail!("goal target must be a finite number");
+    }
     let dir: Direction = direction.parse()?;
     let tf: Timeframe = timeframe.parse()?;
     // Convert target from user units (e.g., imperial) to metric for storage

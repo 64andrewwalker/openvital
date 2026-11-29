@@ -1,8 +1,8 @@
 use anyhow::Result;
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::params;
 
-use crate::core::tz::AppTz;
+use crate::core::tz::{AppTz, padded_utc_bounds};
 use crate::models::meal::{Meal, MealPreset, MealSlot};
 
 use super::Database;
@@ -230,8 +230,7 @@ impl Database {
         to: NaiveDate,
         tz: &AppTz,
     ) -> Result<Vec<Meal>> {
-        let start = format!("{}T00:00:00", from - Duration::days(1));
-        let end_excl = format!("{}T00:00:00", to + Duration::days(2));
+        let (start, end_excl) = padded_utc_bounds(Some(from), Some(to))?;
         let sql = format!(
             "SELECT {MEAL_COLS} FROM meals WHERE timestamp >= ?1 AND timestamp < ?2 ORDER BY timestamp ASC"
         );

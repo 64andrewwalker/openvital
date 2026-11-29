@@ -4,7 +4,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
-use crate::core::tz::AppTz;
+use crate::core::tz::{AppTz, checked_sub_days};
 use crate::db::Database;
 use crate::models::metric::Category;
 
@@ -104,34 +104,35 @@ pub fn compute_in_tz(
 
     let limit = last.unwrap_or(12) as usize;
 
-    // Special disjoint union for `calories_in` when meals exist in DB.
+    // Consistent daily-total aggregation for `calories_in` (whether structured meals exist or not):
+    // excludes medication rows, normalizes kJ -> kcal, and combines disjoint metrics + meals per day.
     if metric_type == "calories_in" {
-        let all_meals = db.query_all_meals()?;
-        let has_meal_kcal = all_meals.iter().any(|m| m.kcal.is_some());
-        if has_meal_kcal {
-            // Sum disjoint sources per local day: legacy metrics.calories_in + meals.kcal
-            let mut per_day: BTreeMap<NaiveDate, f64> = BTreeMap::new();
-            for e in &entries {
-                *per_day.entry(tz.date_of(e.timestamp)).or_insert(0.0) += e.value;
-            }
-            for m in &all_meals {
-                if let Some(k) = m.kcal {
-                    *per_day.entry(tz.date_of(m.timestamp)).or_insert(0.0) += k;
-                }
-            }
-            let mut buckets: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-            for (date, daily_total) in per_day {
-                let key = period_key(date, &period);
-                buckets.entry(key).or_default().push(daily_total);
-            }
-            return Ok(build_trend_result(
-                metric_type,
-                &period,
-                buckets,
-                false,
-                limit,
-            ));
+        let per_day = crate::core::meal::daily_calories_in_tz(db, None, None, tz)?;
+        if per_day.is_empty() {
+            return Ok(TrendResult {
+                metric_type: metric_type.to_string(),
+                period: period_label(&period),
+                data: Vec::new(),
+                trend: TrendSummary {
+                    direction: "stable".to_string(),
+                    rate: 0.0,
+                    rate_unit: format!("per {}", period_noun(&period)),
+                    projected_30d: None,
+                },
+            });
         }
+        let mut buckets: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+        for (date, dc) in per_day {
+            let key = period_key(date, &period);
+            buckets.entry(key).or_default().push(dc.total_kcal());
+        }
+        return Ok(build_trend_result(
+            metric_type,
+            &period,
+            buckets,
+            false,
+            limit,
+        ));
     }
 
     if entries.is_empty() {
@@ -309,42 +310,14 @@ pub fn correlate_in_tz(
     last_days: Option<u32>,
     tz: &AppTz,
 ) -> Result<CorrelationResult> {
-    let all_a = db.query_by_type_asc(metric_a, None)?;
-    let all_b = db.query_by_type_asc(metric_b, None)?;
-
-    let has_non_med_a = all_a.iter().any(|e| e.category != Category::Medication);
-    let has_non_med_b = all_b.iter().any(|e| e.category != Category::Medication);
-    let entries_a: Vec<_> = if has_non_med_a {
-        all_a
-            .into_iter()
-            .filter(|e| e.category != Category::Medication)
-            .collect()
-    } else {
-        all_a
-    };
-    let entries_b: Vec<_> = if has_non_med_b {
-        all_b
-            .into_iter()
-            .filter(|e| e.category != Category::Medication)
-            .collect()
-    } else {
-        all_b
-    };
-
-    let is_med_a = !has_non_med_a
-        && entries_a
-            .first()
-            .is_some_and(|e| e.category == Category::Medication);
-    let is_med_b = !has_non_med_b
-        && entries_b
-            .first()
-            .is_some_and(|e| e.category == Category::Medication);
-
-    let avg_a = daily_values(&entries_a, is_med_a, tz);
-    let avg_b = daily_values(&entries_b, is_med_b, tz);
+    let avg_a = daily_series_in_tz(db, metric_a, tz)?;
+    let avg_b = daily_series_in_tz(db, metric_b, tz)?;
 
     let mut pairs: Vec<(f64, f64)> = Vec::new();
-    let cutoff = last_days.map(|d| tz.today() - chrono::Duration::days(d as i64));
+    let cutoff = match last_days {
+        Some(d) => Some(checked_sub_days(tz.today(), d, "--last")?),
+        None => None,
+    };
 
     for (date, val_a) in &avg_a {
         if let Some(cutoff_date) = cutoff
@@ -402,6 +375,35 @@ pub fn correlate_in_tz(
         data_points: n,
         interpretation,
     })
+}
+
+fn daily_series_in_tz(
+    db: &Database,
+    metric_type: &str,
+    tz: &AppTz,
+) -> Result<BTreeMap<NaiveDate, f64>> {
+    if metric_type == "calories_in" {
+        let per_day = crate::core::meal::daily_calories_in_tz(db, None, None, tz)?;
+        return Ok(per_day
+            .into_iter()
+            .map(|(date, dc)| (date, dc.total_kcal()))
+            .collect());
+    }
+
+    let all = db.query_by_type_asc(metric_type, None)?;
+    let has_non_med = all.iter().any(|e| e.category != Category::Medication);
+    let entries: Vec<_> = if has_non_med {
+        all.into_iter()
+            .filter(|e| e.category != Category::Medication)
+            .collect()
+    } else {
+        all
+    };
+    let is_med = !has_non_med
+        && entries
+            .first()
+            .is_some_and(|e| e.category == Category::Medication);
+    Ok(daily_values(&entries, is_med, tz))
 }
 
 fn daily_values(

@@ -77,7 +77,22 @@ pub fn run(skip: bool, units_arg: Option<&str>) -> Result<()> {
 
         println!("\nSetup complete. Data stored in {:?}", Config::data_dir());
     } else {
-        config.save()?;
+        Config::update(|cfg| {
+            if cfg.aliases.is_empty() {
+                cfg.aliases = Config::default_aliases();
+            }
+            if let Some(system) = units_arg {
+                match system {
+                    "imperial" => cfg.units = Units::imperial(),
+                    "metric" => cfg.units = Units::default(),
+                    other => anyhow::bail!(
+                        "Unknown unit system '{}'. Use 'metric' or 'imperial'.",
+                        other
+                    ),
+                }
+            }
+            Ok(())
+        })?;
         println!("Config initialized with defaults at {:?}", Config::path());
     }
 

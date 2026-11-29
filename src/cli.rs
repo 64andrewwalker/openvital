@@ -238,6 +238,22 @@ pub enum Commands {
 
 #[derive(Subcommand)]
 pub enum LogAction {
+    /// Log a single metric entry unambiguously (use for metric names like edit, delete, purge, or add)
+    Add {
+        /// Metric type (e.g. weight, cardio, edit, delete) or alias
+        r#type: String,
+        /// Metric value
+        value: String,
+        /// Free-text note
+        #[arg(long)]
+        note: Option<String>,
+        /// Comma-separated tags
+        #[arg(long)]
+        tags: Option<String>,
+        /// Data source (default: manual)
+        #[arg(long)]
+        source: Option<String>,
+    },
     /// Delete a single log entry by ID
     Delete {
         /// Entry ID to delete

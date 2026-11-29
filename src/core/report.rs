@@ -4,7 +4,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 
 use crate::core::meal::PeriodMealSummary;
-use crate::core::tz::AppTz;
+use crate::core::tz::{AppTz, validate_supported_date};
 use crate::db::Database;
 
 #[derive(Debug, Serialize)]
@@ -13,9 +13,16 @@ pub struct ReportResult {
     pub to: NaiveDate,
     pub days_with_entries: u32,
     pub total_entries: u32,
+    pub has_data: bool,
     pub metrics: Vec<MetricSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meals: Option<PeriodMealSummary>,
+}
+
+impl ReportResult {
+    pub fn is_empty(&self) -> bool {
+        !self.has_data
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -42,8 +49,11 @@ pub fn generate_in_tz(
     to: NaiveDate,
     tz: &AppTz,
 ) -> Result<ReportResult> {
+    validate_supported_date(from)?;
+    validate_supported_date(to)?;
     let entries = db.query_by_date_range_in_tz(from, to, tz)?;
     let meals = crate::core::meal::summarize_period_in_tz(db, from, to, tz)?;
+    let has_data = !entries.is_empty() || meals.is_some();
 
     if entries.is_empty() {
         return Ok(ReportResult {
@@ -51,6 +61,7 @@ pub fn generate_in_tz(
             to,
             days_with_entries: 0,
             total_entries: 0,
+            has_data,
             metrics: Vec::new(),
             meals,
         });
@@ -93,6 +104,7 @@ pub fn generate_in_tz(
         to,
         days_with_entries: distinct_days.len() as u32,
         total_entries: entries.len() as u32,
+        has_data,
         metrics,
         meals,
     })

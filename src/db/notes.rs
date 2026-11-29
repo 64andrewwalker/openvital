@@ -1,8 +1,8 @@
 use anyhow::Result;
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::params;
 
-use crate::core::tz::AppTz;
+use crate::core::tz::{AppTz, padded_utc_bounds};
 use crate::models::note::{Note, NoteCategory};
 
 use super::Database;
@@ -69,12 +69,7 @@ impl Database {
         limit: Option<usize>,
         tz: &AppTz,
     ) -> Result<Vec<Note>> {
-        let from_str = from
-            .map(|d| format!("{}T00:00:00", d - Duration::days(1)))
-            .unwrap_or_default();
-        let to_str = to
-            .map(|d| format!("{}T00:00:00", d + Duration::days(2)))
-            .unwrap_or_else(|| "9999-12-31T23:59:59Z".to_string());
+        let (from_str, to_str) = padded_utc_bounds(from, to)?;
 
         let mut stmt = self.conn.prepare(
             "SELECT id, timestamp, category, text, tags

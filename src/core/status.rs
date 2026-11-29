@@ -1,10 +1,10 @@
 use anyhow::Result;
-use chrono::{Duration, NaiveDate};
+use chrono::NaiveDate;
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::core::meal::MealSummary;
-use crate::core::tz::AppTz;
+use crate::core::tz::{AppTz, checked_sub_days, validate_supported_date};
 use crate::db::Database;
 use crate::models::config::{Alerts, Config};
 
@@ -117,50 +117,55 @@ pub fn compute_for_date(
         None
     };
 
-    // Compute medication status
-    let medications = match crate::core::med::adherence_status_in_tz(db, None, 7, tz) {
-        Ok(med_statuses) if !med_statuses.is_empty() => {
-            let active_count = med_statuses.len();
-            let mut adherent = 0;
-            let mut non_adherent = 0;
-            let mut as_needed_count = 0;
-            let mut missed = Vec::new();
+    // Compute medication status (using unified date-scoped eligibility and schedule)
+    let medications =
+        match crate::core::med::adherence_status_for_date_in_tz(db, None, 7, today, tz) {
+            Ok(med_statuses) if !med_statuses.is_empty() => {
+                let active_count = med_statuses.len();
+                let mut adherent = 0;
+                let mut non_adherent = 0;
+                let mut as_needed_count = 0;
+                let mut missed = Vec::new();
 
-            for s in &med_statuses {
-                match s.adherent_today {
-                    Some(true) => adherent += 1,
-                    Some(false) => {
-                        non_adherent += 1;
-                        let taken = s.taken_today;
-                        if let Some(req) = s.required_today {
-                            missed.push(format!("{} ({}/{} taken)", s.name, taken, req));
-                        } else {
-                            missed.push(format!("{} ({} taken this week)", s.name, taken));
+                for s in &med_statuses {
+                    match s.adherent_today {
+                        Some(true) => adherent += 1,
+                        Some(false) => {
+                            non_adherent += 1;
+                            let taken = s.taken_today;
+                            if let Some(req) = s.required_today {
+                                missed.push(format!("{} ({}/{} taken)", s.name, taken, req));
+                            } else {
+                                missed.push(format!("{} ({} taken this week)", s.name, taken));
+                            }
+                        }
+                        None => {
+                            if s.frequency == "as_needed" {
+                                as_needed_count += 1;
+                            }
                         }
                     }
-                    None => as_needed_count += 1,
                 }
+
+                let adherence_values: Vec<f64> =
+                    med_statuses.iter().filter_map(|s| s.adherence_7d).collect();
+                let overall = if adherence_values.is_empty() {
+                    None
+                } else {
+                    Some(adherence_values.iter().sum::<f64>() / adherence_values.len() as f64)
+                };
+
+                Some(MedicationStatus {
+                    active_count,
+                    adherent_today: adherent,
+                    non_adherent_today: non_adherent,
+                    as_needed: as_needed_count,
+                    missed,
+                    overall_adherence_7d: overall,
+                })
             }
-
-            let adherence_values: Vec<f64> =
-                med_statuses.iter().filter_map(|s| s.adherence_7d).collect();
-            let overall = if adherence_values.is_empty() {
-                None
-            } else {
-                Some(adherence_values.iter().sum::<f64>() / adherence_values.len() as f64)
-            };
-
-            Some(MedicationStatus {
-                active_count,
-                adherent_today: adherent,
-                non_adherent_today: non_adherent,
-                as_needed: as_needed_count,
-                missed,
-                overall_adherence_7d: overall,
-            })
-        }
-        _ => None,
-    };
+            _ => None,
+        };
 
     Ok(StatusData {
         date: today,
@@ -189,7 +194,8 @@ pub fn compute_streaks(db: &Database, today: NaiveDate) -> Result<Streaks> {
 }
 
 pub fn compute_streaks_in_tz(db: &Database, today: NaiveDate, tz: &AppTz) -> Result<Streaks> {
-    let from = today - Duration::days(365);
+    validate_supported_date(today)?;
+    let from = checked_sub_days(today, 365, "streak")?;
     let dates = db.distinct_entry_dates_in_tz(from, today, tz)?;
 
     let mut streak = 0u32;
@@ -197,7 +203,10 @@ pub fn compute_streaks_in_tz(db: &Database, today: NaiveDate, tz: &AppTz) -> Res
     for d in dates {
         if d == check_date {
             streak += 1;
-            check_date -= Duration::days(1);
+            match checked_sub_days(check_date, 1, "streak") {
+                Ok(prev) => check_date = prev,
+                Err(_) => break,
+            }
         } else {
             break;
         }
@@ -224,6 +233,7 @@ pub fn check_consecutive_pain_in_tz(
     alerts: &Alerts,
     tz: &AppTz,
 ) -> Result<Vec<ConsecutivePainAlert>> {
+    validate_supported_date(today)?;
     let threshold = alerts.pain_threshold as f64;
     let required_days = alerts.pain_consecutive_days as u32;
     let mut result = Vec::new();
@@ -232,7 +242,7 @@ pub fn check_consecutive_pain_in_tz(
         let mut consecutive = 0u32;
         let mut latest_value = 0.0f64;
 
-        let from = today - Duration::days(29);
+        let from = checked_sub_days(today, 29, "pain_alert")?;
         let entries = db.query_all_in_tz(Some(pain_type), Some(from), Some(today), tz)?;
 
         let mut has_pain = [None; 30];

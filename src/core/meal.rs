@@ -1,28 +1,98 @@
 use anyhow::{Result, bail};
-use chrono::{Duration, NaiveDate, Utc};
+use chrono::{NaiveDate, Utc};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-use crate::core::tz::AppTz;
+use crate::core::tz::{AppTz, checked_sub_days, validate_supported_date};
+use crate::core::units::{normalize_energy_to_kcal, validate_finite_non_negative};
 use crate::db::Database;
 use crate::models::config::Config;
 use crate::models::meal::{Meal, MealPreset, MealSlot};
+use crate::models::metric::Category;
 
 fn validate_non_negative(name: &str, val: Option<f64>) -> Result<Option<f64>> {
-    if let Some(v) = val
-        && (!v.is_finite() || v < 0.0)
-    {
-        bail!("{name} must be a non-negative finite number");
+    match val {
+        Some(v) => Ok(Some(validate_finite_non_negative(name, v)?)),
+        None => Ok(None),
     }
-    Ok(val)
 }
 
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
-fn scale_opt(v: Option<f64>, scale: f64) -> Option<f64> {
-    v.map(|x| round1(x * scale))
+fn scale_opt(name: &str, v: Option<f64>, scale: f64) -> Result<Option<f64>> {
+    match v {
+        Some(x) => {
+            let scaled = x * scale;
+            let rounded = round1(scaled);
+            if !scaled.is_finite() || !rounded.is_finite() || rounded < 0.0 {
+                bail!("{name} overflowed to a non-finite value after scaling");
+            }
+            Ok(Some(rounded))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Daily calorie totals combining disjoint legacy `metrics.calories_in` (excluding medication rows,
+/// normalizing `kJ` → `kcal`) and structured `meals.kcal`.
+#[derive(Debug, Clone, Default)]
+pub struct DailyCalories {
+    pub legacy_kcal: f64,
+    pub meal_kcal: f64,
+}
+
+impl DailyCalories {
+    pub fn total_kcal(&self) -> f64 {
+        self.legacy_kcal + self.meal_kcal
+    }
+}
+
+/// Shared calorie reader helper across `meal summary`, `goal status`, `trend`, and `correlate`.
+///
+/// - Excludes `category = 'medication'` rows so medications named `calories_in` never pollute nutrition totals.
+/// - Normalizes `kJ` → `kcal` (`/ 4.184`) and fails explicitly on incompatible energy units.
+/// - Combines disjoint `metrics.calories_in` + `meals.kcal` per local calendar day in `tz`.
+pub fn daily_calories_in_tz(
+    db: &Database,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+    tz: &AppTz,
+) -> Result<BTreeMap<NaiveDate, DailyCalories>> {
+    let mut per_day: BTreeMap<NaiveDate, DailyCalories> = BTreeMap::new();
+
+    let metric_entries = db.query_all_in_tz(Some("calories_in"), from, to, tz)?;
+    for m in &metric_entries {
+        if m.category == Category::Medication {
+            continue;
+        }
+        let kcal = normalize_energy_to_kcal(m.value, &m.unit)?;
+        let day = tz.date_of(m.timestamp);
+        per_day.entry(day).or_default().legacy_kcal += kcal;
+    }
+
+    let meals = match (from, to) {
+        (Some(f), Some(t)) => db.query_meals_by_date_range_in_tz(f, t, tz)?,
+        _ => db
+            .query_all_meals()?
+            .into_iter()
+            .filter(|m| {
+                let d = tz.date_of(m.timestamp);
+                from.is_none_or(|f| d >= f) && to.is_none_or(|t| d <= t)
+            })
+            .collect(),
+    };
+
+    for m in &meals {
+        if let Some(k) = m.kcal {
+            validate_finite_non_negative("meal kcal", k)?;
+            let day = tz.date_of(m.timestamp);
+            per_day.entry(day).or_default().meal_kcal += k;
+        }
+    }
+
+    Ok(per_day)
 }
 
 fn parse_tags(raw: Option<&str>) -> Vec<String> {
@@ -117,20 +187,34 @@ pub fn add_meal(db: &Database, config: &Config, params: AddMealParams<'_>) -> Re
         _ => bail!("--name is required (or specify --preset)"),
     };
 
-    let kcal = validate_non_negative("kcal", params.kcal)?
-        .or_else(|| scale_opt(preset.as_ref().and_then(|p| p.kcal), scale));
-    let protein_g = validate_non_negative("protein", params.protein_g)?
-        .or_else(|| scale_opt(preset.as_ref().and_then(|p| p.protein_g), scale));
-    let carbs_g = validate_non_negative("carbs", params.carbs_g)?
-        .or_else(|| scale_opt(preset.as_ref().and_then(|p| p.carbs_g), scale));
-    let fat_g = validate_non_negative("fat", params.fat_g)?
-        .or_else(|| scale_opt(preset.as_ref().and_then(|p| p.fat_g), scale));
-    let veggies_g = validate_non_negative("veggies", params.veggies_g)?
-        .or_else(|| scale_opt(preset.as_ref().and_then(|p| p.veggies_g), scale));
-    let fiber_g = validate_non_negative("fiber", params.fiber_g)?
-        .or_else(|| scale_opt(preset.as_ref().and_then(|p| p.fiber_g), scale));
-    let fruit_g = validate_non_negative("fruit-g", params.fruit_g)?
-        .or_else(|| scale_opt(preset.as_ref().and_then(|p| p.fruit_g), scale));
+    let kcal = match validate_non_negative("kcal", params.kcal)? {
+        Some(v) => Some(v),
+        None => scale_opt("kcal", preset.as_ref().and_then(|p| p.kcal), scale)?,
+    };
+    let protein_g = match validate_non_negative("protein", params.protein_g)? {
+        Some(v) => Some(v),
+        None => scale_opt("protein", preset.as_ref().and_then(|p| p.protein_g), scale)?,
+    };
+    let carbs_g = match validate_non_negative("carbs", params.carbs_g)? {
+        Some(v) => Some(v),
+        None => scale_opt("carbs", preset.as_ref().and_then(|p| p.carbs_g), scale)?,
+    };
+    let fat_g = match validate_non_negative("fat", params.fat_g)? {
+        Some(v) => Some(v),
+        None => scale_opt("fat", preset.as_ref().and_then(|p| p.fat_g), scale)?,
+    };
+    let veggies_g = match validate_non_negative("veggies", params.veggies_g)? {
+        Some(v) => Some(v),
+        None => scale_opt("veggies", preset.as_ref().and_then(|p| p.veggies_g), scale)?,
+    };
+    let fiber_g = match validate_non_negative("fiber", params.fiber_g)? {
+        Some(v) => Some(v),
+        None => scale_opt("fiber", preset.as_ref().and_then(|p| p.fiber_g), scale)?,
+    };
+    let fruit_g = match validate_non_negative("fruit-g", params.fruit_g)? {
+        Some(v) => Some(v),
+        None => scale_opt("fruit-g", preset.as_ref().and_then(|p| p.fruit_g), scale)?,
+    };
 
     let tags = if let Some(t) = params.tags {
         parse_tags(Some(t))
@@ -250,12 +334,13 @@ pub fn list_meals(
 ) -> Result<(NaiveDate, NaiveDate, Vec<Meal>)> {
     let tz = config.resolve_tz()?;
     if let Some(d) = date {
+        validate_supported_date(d)?;
         let meals = db.query_meals_by_date_in_tz(d, &tz)?;
         return Ok((d, d, meals));
     }
     let today = tz.today();
     let span = days.unwrap_or(1).max(1);
-    let from = today - Duration::days((span - 1) as i64);
+    let from = checked_sub_days(today, span - 1, "--days")?;
     let meals = db.query_meals_by_date_range_in_tz(from, today, &tz)?;
     Ok((from, today, meals))
 }
@@ -403,9 +488,10 @@ pub fn summarize_date_in_tz(
         b.fruit_g = round1(b.fruit_g);
     }
 
-    // Legacy `calories_in` entries on the same local date (disjoint from `meals`).
-    let legacy_cal_entries = db.query_all_in_tz(Some("calories_in"), Some(date), Some(date), tz)?;
-    let legacy_calories_in_kcal = round1(legacy_cal_entries.iter().map(|m| m.value).sum());
+    // Shared calorie reader (excludes medication rows, normalizes kJ -> kcal).
+    let cal_by_day = daily_calories_in_tz(db, Some(date), Some(date), tz)?;
+    let legacy_calories_in_kcal =
+        round1(cal_by_day.get(&date).map(|d| d.legacy_kcal).unwrap_or(0.0));
     let effective_kcal = round1(totals.kcal + legacy_calories_in_kcal);
 
     // Resolve targets: [profile] takes precedence over active daily goals.

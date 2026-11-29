@@ -16,12 +16,17 @@ pub fn run_export(
     with_medications: bool,
     human: bool,
 ) -> Result<()> {
+    let config = Config::load()?;
+    let tz = config.resolve_tz()?;
+    let resolved_type = metric_type.map(|t| config.resolve_alias(t));
     let db = Database::open(&Config::db_path())?;
 
     let content = match format {
-        "csv" => export::to_csv(&db, metric_type, from, to)?,
-        "json" if with_medications => export::to_json_with_medications(&db, metric_type, from, to)?,
-        "json" => export::to_json(&db, metric_type, from, to)?,
+        "csv" => export::to_csv_in_tz(&db, resolved_type.as_deref(), from, to, &tz)?,
+        "json" if with_medications => {
+            export::to_json_with_medications_in_tz(&db, resolved_type.as_deref(), from, to, &tz)?
+        }
+        "json" => export::to_json_in_tz(&db, resolved_type.as_deref(), from, to, &tz)?,
         other => anyhow::bail!("unsupported format: {} (expected csv/json)", other),
     };
 

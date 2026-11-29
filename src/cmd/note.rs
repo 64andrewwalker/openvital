@@ -39,6 +39,7 @@ pub fn run_add(
 }
 
 pub fn run_list(
+    date_str: Option<&str>,
     days: Option<u32>,
     limit: Option<usize>,
     category: Option<&str>,
@@ -49,10 +50,16 @@ pub fn run_list(
     let tz = config.resolve_tz()?;
     let db = Database::open(&Config::db_path())?;
 
+    let date = match date_str {
+        Some(s) => Some(tz.parse_date(s)?),
+        None => None,
+    };
+
     let notes = note::list_notes(
         &db,
         &config,
         ListNotesParams {
+            date,
             days,
             limit,
             category,

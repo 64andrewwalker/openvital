@@ -127,16 +127,16 @@ fn compute_current_in_tz(
         })
         .collect();
 
-    // Consistency guard for `calories_in`: include meal calories (which are disjoint from metrics).
+    // Consistency guard for `calories_in`: shared calorie reader excludes medication rows,
+    // normalizes kJ -> kcal, and combines disjoint metrics + structured meals.
     if goal.metric_type == "calories_in" {
-        let meals = db.query_meals_by_date_range_in_tz(start_date, end_date, tz)?;
-        let meal_kcals: Vec<f64> = meals.iter().filter_map(|m| m.kcal).collect();
-        if filtered_entries.is_empty() && meal_kcals.is_empty() {
+        let per_day =
+            crate::core::meal::daily_calories_in_tz(db, Some(start_date), Some(end_date), tz)?;
+        if per_day.is_empty() {
             return Ok(None);
         }
-        let metric_sum: f64 = filtered_entries.iter().map(|m| m.value).sum();
-        let meal_sum: f64 = meal_kcals.iter().sum();
-        return Ok(Some(metric_sum + meal_sum));
+        let total: f64 = per_day.values().map(|d| d.total_kcal()).sum();
+        return Ok(Some(total));
     }
 
     if filtered_entries.is_empty() {

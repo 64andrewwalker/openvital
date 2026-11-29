@@ -1,4 +1,5 @@
 use anyhow::Result;
+use chrono::NaiveDate;
 use serde_json::json;
 
 use openvital::core::query::{self, ShowResult};
@@ -11,6 +12,8 @@ pub fn run(
     metric_type: Option<&str>,
     last: Option<u32>,
     date_str: Option<&str>,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
     human_flag: bool,
 ) -> Result<()> {
     let config = Config::load()?;
@@ -20,7 +23,7 @@ pub fn run(
         Some(s) => Some(tz.parse_date(s)?),
         None => None,
     };
-    let result = query::show(&db, &config, metric_type, last, date)?;
+    let result = query::show_with_range(&db, &config, metric_type, last, date, from, to)?;
 
     match result {
         ShowResult::ByType {

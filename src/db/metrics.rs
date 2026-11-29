@@ -1,12 +1,26 @@
 use anyhow::Result;
-use chrono::{DateTime, Duration, NaiveDate, Utc};
-use rusqlite::params;
-use std::collections::BTreeSet;
+use chrono::{DateTime, NaiveDate, Utc};
+use rusqlite::{OptionalExtension, params};
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::core::tz::AppTz;
+use crate::core::tz::{AppTz, padded_utc_bounds, validate_supported_date};
 use crate::models::metric::{Category, Metric};
 
 use super::Database;
+
+/// Result of deleting a metric row with optional atomic medication stock reconciliation.
+pub struct DeletedMetricReconcile {
+    pub metric: Metric,
+    pub restored_stock: Option<(String, i64)>,
+}
+
+struct MedCourseCandidate {
+    id: String,
+    name: String,
+    started_at: String,
+    stopped_at: Option<String>,
+    stock: Option<i64>,
+}
 
 struct MetricRow {
     id: String,
@@ -277,8 +291,7 @@ impl Database {
         to: NaiveDate,
         tz: &AppTz,
     ) -> Result<Vec<Metric>> {
-        let start = format!("{}T00:00:00", from - Duration::days(1));
-        let end_excl = format!("{}T00:00:00", to + Duration::days(2));
+        let (start, end_excl) = padded_utc_bounds(Some(from), Some(to))?;
         let mut stmt = self.conn.prepare(
             "SELECT id, timestamp, category, type, value, unit, note, tags, source
              FROM metrics WHERE timestamp >= ?1 AND timestamp < ?2 ORDER BY timestamp ASC",
@@ -317,12 +330,7 @@ impl Database {
         to: Option<NaiveDate>,
         tz: &AppTz,
     ) -> Result<Vec<Metric>> {
-        let from_str = from
-            .map(|d| format!("{}T00:00:00", d - Duration::days(1)))
-            .unwrap_or_default();
-        let to_str = to
-            .map(|d| format!("{}T00:00:00", d + Duration::days(2)))
-            .unwrap_or_else(|| "9999-12-31T23:59:59Z".to_string());
+        let (from_str, to_str) = padded_utc_bounds(from, to)?;
 
         let mut metrics = Vec::new();
         if let Some(t) = metric_type {
@@ -444,9 +452,105 @@ impl Database {
         Ok(count > 0)
     }
 
+    /// Atomically delete a metric by ID and, when it is a medication dose (`category = 'medication'`),
+    /// reconcile stock (+1) on the matching stock-tracked medication inside the same transaction.
+    pub fn delete_metric_reconcile_stock(
+        &self,
+        id: &str,
+    ) -> Result<Option<DeletedMetricReconcile>> {
+        self.with_immediate_tx(|conn| {
+            let existing: Option<MetricRow> = conn
+                .query_row(
+                    "SELECT id, timestamp, category, type, value, unit, note, tags, source
+                     FROM metrics WHERE id = ?1",
+                    params![id],
+                    |row| {
+                        Ok(MetricRow {
+                            id: row.get(0)?,
+                            timestamp: row.get(1)?,
+                            category: row.get(2)?,
+                            metric_type: row.get(3)?,
+                            value: row.get(4)?,
+                            unit: row.get(5)?,
+                            note: row.get(6)?,
+                            tags: row.get(7)?,
+                            source: row.get(8)?,
+                        })
+                    },
+                )
+                .optional()?;
+
+            let Some(row) = existing else {
+                return Ok(None);
+            };
+            let metric = row_to_metric(row)?;
+
+            conn.execute("DELETE FROM metrics WHERE id = ?1", params![id])?;
+
+            let mut restored_stock = None;
+            if metric.category == Category::Medication {
+                let mut stmt = conn.prepare(
+                    "SELECT id, name, started_at, stopped_at, stock
+                     FROM medications
+                     WHERE name = ?1
+                     ORDER BY active DESC, created_at DESC",
+                )?;
+                let candidates: Vec<MedCourseCandidate> = stmt
+                    .query_map(params![&metric.metric_type], |r| {
+                        Ok(MedCourseCandidate {
+                            id: r.get(0)?,
+                            name: r.get(1)?,
+                            started_at: r.get(2)?,
+                            stopped_at: r.get(3)?,
+                            stock: r.get(4)?,
+                        })
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+
+                // Prefer the course whose lifetime covers the dose timestamp; fall back to latest/active.
+                let matched = candidates
+                    .iter()
+                    .find(|c| {
+                        let start_ok = DateTime::parse_from_rfc3339(&c.started_at)
+                            .map(|dt| metric.timestamp >= dt.with_timezone(&Utc))
+                            .unwrap_or(true);
+                        let stop_ok = match &c.stopped_at {
+                            Some(s) => DateTime::parse_from_rfc3339(s)
+                                .map(|dt| metric.timestamp <= dt.with_timezone(&Utc))
+                                .unwrap_or(true),
+                            None => true,
+                        };
+                        start_ok && stop_ok
+                    })
+                    .or_else(|| candidates.first());
+
+                if let Some(c) = matched
+                    && c.stock.is_some()
+                {
+                    let new_stock: Option<i64> = conn
+                        .query_row(
+                            "UPDATE medications SET stock = stock + 1 WHERE id = ?1 AND stock IS NOT NULL RETURNING stock",
+                            params![&c.id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(stock) = new_stock {
+                        restored_stock = Some((c.name.clone(), stock));
+                    }
+                }
+            }
+
+            Ok(Some(DeletedMetricReconcile {
+                metric,
+                restored_stock,
+            }))
+        })
+    }
+
     /// Find IDs of metrics whose local date (in `tz`) is strictly before `before`.
     fn metric_ids_before(&self, before: NaiveDate, tz: &AppTz) -> Result<Vec<String>> {
-        let upper_bound = format!("{}T00:00:00", before + Duration::days(2));
+        validate_supported_date(before)?;
+        let (_, upper_bound) = padded_utc_bounds(None, Some(before))?;
         let mut stmt = self
             .conn
             .prepare("SELECT id, timestamp FROM metrics WHERE timestamp < ?1")?;
@@ -546,5 +650,138 @@ impl Database {
         }
         tx.commit()?;
         Ok((inserted, skipped))
+    }
+
+    /// Atomically import Apple Health direct samples (deduplicated by type, timestamp, value, source, note)
+    /// and daily aggregated snapshots (upserted/replaced by `(source, type, local_date)` in `tz`).
+    ///
+    /// Returns `(inserted_or_updated, skipped_duplicates, by_type)`.
+    pub fn import_apple_health_atomic(
+        &self,
+        direct_metrics: &[Metric],
+        daily_snapshots: &[(NaiveDate, Metric)],
+        tz: &AppTz,
+    ) -> Result<(usize, usize, BTreeMap<String, usize>)> {
+        self.with_immediate_tx(|conn| {
+            let mut imported = 0usize;
+            let mut skipped = 0usize;
+            let mut by_type: BTreeMap<String, usize> = BTreeMap::new();
+
+            {
+                let mut check_direct = conn.prepare(
+                    "SELECT 1 FROM metrics
+                     WHERE type = ?1
+                       AND timestamp = ?2
+                       AND ABS(value - ?3) < 1e-6
+                       AND source = ?4
+                       AND COALESCE(note, '') = COALESCE(?5, '')
+                     LIMIT 1",
+                )?;
+                let mut insert_stmt = conn.prepare(
+                    "INSERT INTO metrics (id, timestamp, category, type, value, unit, note, tags, source)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )?;
+
+                for m in direct_metrics {
+                    let ts_rfc = m.timestamp.to_rfc3339();
+                    if check_direct.exists(params![
+                        &m.metric_type,
+                        &ts_rfc,
+                        m.value,
+                        &m.source,
+                        &m.note,
+                    ])? {
+                        skipped += 1;
+                        continue;
+                    }
+                    let tags_json = if m.tags.is_empty() {
+                        None
+                    } else {
+                        Some(serde_json::to_string(&m.tags)?)
+                    };
+                    insert_stmt.execute(params![
+                        m.id,
+                        ts_rfc,
+                        m.category.to_string(),
+                        m.metric_type,
+                        m.value,
+                        m.unit,
+                        m.note,
+                        tags_json,
+                        m.source,
+                    ])?;
+                    imported += 1;
+                    *by_type.entry(m.metric_type.clone()).or_insert(0) += 1;
+                }
+
+                // Daily snapshot upsert/replacement keyed by (source, type, local_date)
+                let mut find_daily = conn.prepare(
+                    "SELECT id, timestamp, value FROM metrics
+                     WHERE source = ?1 AND type = ?2 AND timestamp >= ?3 AND timestamp < ?4
+                     ORDER BY timestamp ASC",
+                )?;
+                let mut update_daily = conn.prepare(
+                    "UPDATE metrics SET timestamp = ?1, value = ?2, unit = ?3, note = ?4 WHERE id = ?5",
+                )?;
+                let mut delete_extra = conn.prepare("DELETE FROM metrics WHERE id = ?1")?;
+
+                for (local_date, m) in daily_snapshots {
+                    let (start, end_excl) = padded_utc_bounds(Some(*local_date), Some(*local_date))?;
+                    let existing: Vec<(String, f64)> = find_daily
+                        .query_map(params![&m.source, &m.metric_type, &start, &end_excl], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?))
+                        })?
+                        .filter_map(|res| res.ok())
+                        .filter(|(_, ts_str, _)| {
+                            DateTime::parse_from_rfc3339(ts_str)
+                                .map(|dt| tz.date_of(dt.with_timezone(&Utc)) == *local_date)
+                                .unwrap_or(false)
+                        })
+                        .map(|(id, _, val)| (id, val))
+                        .collect();
+
+                    if existing.len() == 1 && (existing[0].1 - m.value).abs() < 1e-6 {
+                        skipped += 1;
+                        continue;
+                    }
+
+                    let ts_rfc = m.timestamp.to_rfc3339();
+                    if let Some((first_id, _)) = existing.first() {
+                        update_daily.execute(params![
+                            ts_rfc,
+                            m.value,
+                            m.unit,
+                            m.note,
+                            first_id,
+                        ])?;
+                        for (dup_id, _) in existing.iter().skip(1) {
+                            delete_extra.execute(params![dup_id])?;
+                        }
+                    } else {
+                        let tags_json = if m.tags.is_empty() {
+                            None
+                        } else {
+                            Some(serde_json::to_string(&m.tags)?)
+                        };
+                        insert_stmt.execute(params![
+                            m.id,
+                            ts_rfc,
+                            m.category.to_string(),
+                            m.metric_type,
+                            m.value,
+                            m.unit,
+                            m.note,
+                            tags_json,
+                            m.source,
+                        ])?;
+                    }
+
+                    imported += 1;
+                    *by_type.entry(m.metric_type.clone()).or_insert(0) += 1;
+                }
+            }
+
+            Ok((imported, skipped, by_type))
+        })
     }
 }

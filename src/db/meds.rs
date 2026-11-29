@@ -1,9 +1,10 @@
-use anyhow::Result;
+use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use std::str::FromStr;
 
 use crate::models::med::{Frequency, MedTiming, Medication, Route};
+use crate::models::metric::Metric;
 
 use super::Database;
 
@@ -165,6 +166,59 @@ impl Database {
         Ok(count > 0)
     }
 
+    /// Atomically insert a medication dose metric and decrement medication stock (clamped at 0)
+    /// inside a single `BEGIN IMMEDIATE` transaction, returning the committed stock.
+    pub fn record_med_take_atomic(&self, metric: &Metric, med_id: &str) -> Result<Option<i64>> {
+        let tags_json = if metric.tags.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&metric.tags)?)
+        };
+        let ts_rfc = metric.timestamp.to_rfc3339();
+        let cat_str = metric.category.to_string();
+
+        self.with_immediate_tx(|conn| {
+            conn.execute(
+                "INSERT INTO metrics (id, timestamp, category, type, value, unit, note, tags, source)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    metric.id,
+                    ts_rfc,
+                    cat_str,
+                    metric.metric_type,
+                    metric.value,
+                    metric.unit,
+                    metric.note,
+                    tags_json,
+                    metric.source,
+                ],
+            )?;
+
+            let committed_stock: Option<Option<i64>> = conn
+                .query_row(
+                    "UPDATE medications
+                     SET stock = CASE
+                         WHEN stock IS NULL THEN NULL
+                         WHEN stock > 0 THEN stock - 1
+                         ELSE 0
+                     END
+                     WHERE id = ?1
+                     RETURNING stock",
+                    params![med_id],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?;
+
+            match committed_stock {
+                Some(stock) => Ok(stock),
+                None => bail!(
+                    "medication '{}' no longer exists; dose insert rolled back",
+                    med_id
+                ),
+            }
+        })
+    }
+
     pub fn get_medication_by_name(&self, name: &str) -> Result<Option<Medication>> {
         let sql = format!("SELECT {SELECT_COLS} FROM medications WHERE name = ?1 AND active = 1");
         let mut stmt = self.conn.prepare(&sql)?;
@@ -177,7 +231,7 @@ impl Database {
 
     pub fn get_medication_by_name_any(&self, name: &str) -> Result<Option<Medication>> {
         let sql = format!(
-            "SELECT {SELECT_COLS} FROM medications WHERE name = ?1 ORDER BY active DESC LIMIT 1"
+            "SELECT {SELECT_COLS} FROM medications WHERE name = ?1 ORDER BY active DESC, created_at DESC LIMIT 1"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query_map(params![name], |row| map_row!(row))?;
@@ -185,6 +239,19 @@ impl Database {
             Some(row) => Ok(Some(row_to_medication(row?)?)),
             None => Ok(None),
         }
+    }
+
+    pub fn list_medications_by_name(&self, name: &str) -> Result<Vec<Medication>> {
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM medications WHERE name = ?1 ORDER BY started_at ASC, created_at ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![name], |row| map_row!(row))?;
+        let mut meds = Vec::new();
+        for row in rows {
+            meds.push(row_to_medication(row?)?);
+        }
+        Ok(meds)
     }
 
     pub fn list_medications(&self, include_stopped: bool) -> Result<Vec<Medication>> {

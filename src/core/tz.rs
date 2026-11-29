@@ -1,6 +1,81 @@
 use anyhow::{Result, bail};
-use chrono::{DateTime, Local, NaiveDate, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Days, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
+
+/// Maximum reasonable lookback window in days (~1000 years) to avoid overflow or huge scans.
+pub const MAX_LOOKBACK_DAYS: u32 = 365_000;
+
+/// Validate that a calendar date lies within the 4-digit year range `0001..=9998`,
+/// ensuring +/-2 day timezone query padding never panics or breaks lexical ISO comparisons.
+pub fn validate_supported_date(date: NaiveDate) -> Result<NaiveDate> {
+    let y = date.year();
+    if !(1..=9998).contains(&y) {
+        bail!(
+            "date '{}' is out of supported range (years 0001..=9998)",
+            date
+        );
+    }
+    Ok(date)
+}
+
+/// Checked subtraction of `days` from `date`, rejecting absurdly large lookbacks cleanly.
+pub fn checked_sub_days(date: NaiveDate, days: u32, flag_name: &str) -> Result<NaiveDate> {
+    validate_supported_date(date)?;
+    if days > MAX_LOOKBACK_DAYS {
+        bail!(
+            "{} value {} is out of range (maximum supported: {} days)",
+            flag_name,
+            days,
+            MAX_LOOKBACK_DAYS
+        );
+    }
+    let result = date
+        .checked_sub_days(Days::new(u64::from(days)))
+        .ok_or_else(|| {
+            anyhow::anyhow!("date arithmetic out of range for {} = {}", flag_name, days)
+        })?;
+    validate_supported_date(result)
+}
+
+/// Checked addition/subtraction of signed days on `date`.
+pub fn checked_add_days_i64(date: NaiveDate, delta: i64) -> Result<NaiveDate> {
+    validate_supported_date(date)?;
+    let result = if delta >= 0 {
+        date.checked_add_days(Days::new(delta as u64))
+    } else {
+        date.checked_sub_days(Days::new(delta.unsigned_abs()))
+    }
+    .ok_or_else(|| anyhow::anyhow!("date arithmetic out of range for date '{}'", date))?;
+    validate_supported_date(result)
+}
+
+/// Compute padded `[start, end_excl)` UTC timestamp strings for timezone-safe SQL pre-filtering.
+pub fn padded_utc_bounds(
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+) -> Result<(String, String)> {
+    let from_str = match from {
+        Some(d) => {
+            validate_supported_date(d)?;
+            let padded = d
+                .checked_sub_days(Days::new(1))
+                .ok_or_else(|| anyhow::anyhow!("date '{}' is out of supported range", d))?;
+            format!("{}T00:00:00", padded)
+        }
+        None => String::new(),
+    };
+    let to_str = match to {
+        Some(d) => {
+            validate_supported_date(d)?;
+            let padded = d
+                .checked_add_days(Days::new(2))
+                .ok_or_else(|| anyhow::anyhow!("date '{}' is out of supported range", d))?;
+            format!("{}T00:00:00", padded)
+        }
+        None => "9999-12-31T23:59:59Z".to_string(),
+    };
+    Ok((from_str, to_str))
+}
 
 /// Resolved application timezone: either an explicit/detected IANA timezone
 /// or the host's local system timezone (never defaulting to UTC).

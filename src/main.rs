@@ -14,6 +14,12 @@ use std::process;
 fn main() {
     let cli = Cli::parse();
 
+    if let Some(ref cfg_path) = cli.config_path {
+        openvital::models::config::Config::set_path_override(Some(std::path::PathBuf::from(
+            cfg_path,
+        )));
+    }
+
     let result = match cli.command {
         Commands::Init { skip, units } => cmd::init::run(skip, units.as_deref()),
         Commands::Log {
@@ -25,6 +31,21 @@ fn main() {
             source,
             batch,
         } => match action {
+            Some(LogAction::Add {
+                r#type,
+                value,
+                note,
+                tags,
+                source,
+            }) => cmd::log::run(
+                &r#type,
+                &value,
+                note.as_deref(),
+                tags.as_deref(),
+                source.as_deref(),
+                cli.date.as_deref(),
+                cli.human,
+            ),
             Some(LogAction::Delete { id }) => cmd::log::run_delete(&id, cli.human),
             Some(LogAction::Edit {
                 id,
@@ -55,7 +76,7 @@ fn main() {
                             cli.human,
                         ),
                         (None, _) => Err(anyhow!(
-                            "metric type and value are required (or use --batch, delete, edit, purge)"
+                            "metric type and value are required (or use --batch, add, delete, edit, purge)"
                         )),
                         (Some(_), None) => Err(anyhow!("metric value is required")),
                     }
@@ -65,9 +86,16 @@ fn main() {
         Commands::Show {
             r#type,
             last,
-            from: _,
-            to: _,
-        } => cmd::show::run(r#type.as_deref(), last, cli.date.as_deref(), cli.human),
+            from,
+            to,
+        } => cmd::show::run(
+            r#type.as_deref(),
+            last,
+            cli.date.as_deref(),
+            from,
+            to,
+            cli.human,
+        ),
         Commands::Trend {
             r#type,
             period,
@@ -259,7 +287,14 @@ fn main() {
                 limit,
                 category,
                 tag,
-            } => cmd::note::run_list(days, limit, category.as_deref(), tag.as_deref(), cli.human),
+            } => cmd::note::run_list(
+                cli.date.as_deref(),
+                days,
+                limit,
+                category.as_deref(),
+                tag.as_deref(),
+                cli.human,
+            ),
             NoteAction::Delete { id } => cmd::note::run_delete(&id, cli.human),
         },
         Commands::Report {
@@ -354,7 +389,7 @@ fn main() {
             }
             MedAction::Remove { name, yes } => cmd::med::run_remove(&name, yes, cli.human),
             MedAction::Status { name, last } => {
-                cmd::med::run_status(name.as_deref(), last, cli.human)
+                cmd::med::run_status(name.as_deref(), last, cli.date.as_deref(), cli.human)
             }
         },
         Commands::Anomaly {

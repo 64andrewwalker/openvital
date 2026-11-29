@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 
 use anyhow::Result;
-use chrono::{Duration, NaiveDate};
+use chrono::NaiveDate;
 
-use crate::core::tz::AppTz;
+use crate::core::tz::{AppTz, checked_sub_days, validate_supported_date};
 use crate::db::Database;
 use crate::models::anomaly::{
     Anomaly, AnomalyPeriod, AnomalyResult, Baseline, Bounds, Severity, Threshold,
@@ -41,7 +41,8 @@ pub fn detect_for_date_in_tz(
     today: NaiveDate,
     tz: &AppTz,
 ) -> Result<AnomalyResult> {
-    let baseline_start = today - Duration::days(baseline_days as i64);
+    validate_supported_date(today)?;
+    let baseline_start = checked_sub_days(today, baseline_days, "--days")?;
 
     let types_to_scan: Vec<String> = if let Some(t) = metric_type {
         vec![t.to_string()]

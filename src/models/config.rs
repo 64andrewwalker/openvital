@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+
+static CONFIG_PATH_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -114,56 +117,62 @@ impl Default for Alerts {
 }
 
 impl Config {
-    /// Load config from the standard path, or return defaults.
+    /// Override the active config file path for this process (used by `--config <path>`).
+    pub fn set_path_override(path: Option<PathBuf>) {
+        if let Ok(mut guard) = CONFIG_PATH_OVERRIDE.write() {
+            *guard = path;
+        }
+    }
+
+    /// Load config from the active path (`--config` override or default), or return defaults.
     pub fn load() -> anyhow::Result<Self> {
-        let path = Self::path();
+        Self::load_from(&Self::path())
+    }
+
+    /// Load config from an explicit path, or return defaults if the file does not exist.
+    pub fn load_from(path: &Path) -> anyhow::Result<Self> {
         if path.exists() {
-            let contents = std::fs::read_to_string(&path)?;
+            let contents = std::fs::read_to_string(path)?;
             Ok(toml::from_str(&contents)?)
         } else {
             Ok(Self::default())
         }
     }
 
-    /// Save config to the standard path.
+    /// Atomically load, mutate, and save the active config under an advisory file lock,
+    /// preserving any unrecognized TOML sections and keys.
+    pub fn update<F>(mutate: F) -> anyhow::Result<Self>
+    where
+        F: FnOnce(&mut Self) -> anyhow::Result<()>,
+    {
+        Self::update_at(&Self::path(), mutate)
+    }
+
+    /// Atomically load, mutate, and save config at `path` under an advisory file lock,
+    /// preserving any unrecognized TOML sections and keys.
+    pub fn update_at<F>(path: &Path, mutate: F) -> anyhow::Result<Self>
+    where
+        F: FnOnce(&mut Self) -> anyhow::Result<()>,
+    {
+        let _lock = acquire_config_lock(path)?;
+        let (existing_table, mut config) = read_existing_doc_and_config(path)?;
+        mutate(&mut config)?;
+        write_merged_config_atomic(path, existing_table, &config)?;
+        Ok(config)
+    }
+
+    /// Save config to the active path atomically under an advisory file lock,
+    /// preserving any unrecognized TOML sections and keys already in the file.
     pub fn save(&self) -> anyhow::Result<()> {
-        let path = Self::path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-            }
-        }
-        let contents = toml::to_string_pretty(self)?;
+        self.save_to(&Self::path())
+    }
 
-        #[cfg(unix)]
-        {
-            use std::fs::{self, OpenOptions};
-            use std::io::Write;
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-            let mut options = OpenOptions::new();
-            options.write(true).create(true).truncate(true).mode(0o600);
-            let mut file = options.open(&path)?;
-
-            file.write_all(contents.as_bytes())?;
-
-            // Ensure permissions are 0o600 even if file already existed
-            // Setting this after write to avoid data loss on empty file if this fails
-            let mut perms = file.metadata()?.permissions();
-            if perms.mode() & 0o777 != 0o600 {
-                perms.set_mode(0o600);
-                fs::set_permissions(&path, perms)?;
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&path, contents)?;
-        }
-
-        Ok(())
+    /// Save config to an explicit path atomically under an advisory file lock,
+    /// preserving any unrecognized TOML sections and keys already in the file.
+    pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
+        let _lock = acquire_config_lock(path)?;
+        let (existing_table, _) = read_existing_doc_and_config(path)?;
+        write_merged_config_atomic(path, existing_table, self)
     }
 
     /// Resolve an alias to a metric type, or return the input unchanged.
@@ -206,10 +215,197 @@ impl Config {
     }
 
     pub fn path() -> PathBuf {
+        if let Ok(guard) = CONFIG_PATH_OVERRIDE.read()
+            && let Some(ref p) = *guard
+        {
+            return p.clone();
+        }
         Self::data_dir().join("config.toml")
     }
 
     pub fn db_path() -> PathBuf {
         Self::data_dir().join("data.db")
     }
+}
+
+fn ensure_parent_dir(path: &Path) -> anyhow::Result<PathBuf> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&parent)?;
+    #[cfg(unix)]
+    if parent != Path::new(".") {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(parent)
+}
+
+fn acquire_config_lock(path: &Path) -> anyhow::Result<std::fs::File> {
+    let parent = ensure_parent_dir(path)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let lock_path = parent.join(format!(".{file_name}.lock"));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let lock_file = opts.open(&lock_path)?;
+    lock_file.lock()?;
+    Ok(lock_file)
+}
+
+fn read_existing_doc_and_config(path: &Path) -> anyhow::Result<(toml::Table, Config)> {
+    if path.exists() {
+        let raw = std::fs::read_to_string(path)?;
+        let table: toml::Table = toml::from_str(&raw)?;
+        let config: Config = toml::from_str(&raw)?;
+        Ok((table, config))
+    } else {
+        Ok((toml::Table::new(), Config::default()))
+    }
+}
+
+const KNOWN_PROFILE_KEYS: &[&str] = &[
+    "height_cm",
+    "birth_year",
+    "gender",
+    "sex",
+    "activity_level",
+    "calorie_budget",
+    "protein_target_g",
+    "fat_limit_g",
+    "fruit_limit_g",
+    "dietary_rules",
+    "conditions",
+    "primary_exercise",
+];
+
+const KNOWN_UNITS_KEYS: &[&str] = &["system", "weight", "height", "water", "temperature"];
+const KNOWN_ALERTS_KEYS: &[&str] = &["pain_threshold", "pain_consecutive_days"];
+
+fn merge_known_subtable(
+    doc: &mut toml::Table,
+    section: &str,
+    updated_val: Option<&toml::Value>,
+    known_keys: &[&str],
+) {
+    let mut section_table = match doc.get(section) {
+        Some(toml::Value::Table(t)) => t.clone(),
+        _ => toml::Table::new(),
+    };
+    let updated_table = match updated_val {
+        Some(toml::Value::Table(t)) => t,
+        _ => {
+            for k in known_keys {
+                section_table.remove(*k);
+            }
+            if section_table.is_empty() {
+                doc.remove(section);
+            } else {
+                doc.insert(section.to_string(), toml::Value::Table(section_table));
+            }
+            return;
+        }
+    };
+
+    for &k in known_keys {
+        if let Some(v) = updated_table.get(k) {
+            section_table.insert(k.to_string(), v.clone());
+        } else {
+            section_table.remove(k);
+        }
+    }
+    doc.insert(section.to_string(), toml::Value::Table(section_table));
+}
+
+fn write_merged_config_atomic(
+    path: &Path,
+    mut doc: toml::Table,
+    config: &Config,
+) -> anyhow::Result<()> {
+    let parent = ensure_parent_dir(path)?;
+    let updated_val = toml::Value::try_from(config)?;
+    let updated = updated_val
+        .as_table()
+        .ok_or_else(|| anyhow::anyhow!("serialized config is not a TOML table"))?;
+
+    // Merge known top-level keys while preserving all unknown sections/keys.
+    if let Some(tz) = updated.get("timezone") {
+        doc.insert("timezone".to_string(), tz.clone());
+    } else {
+        doc.remove("timezone");
+    }
+
+    merge_known_subtable(
+        &mut doc,
+        "profile",
+        updated.get("profile"),
+        KNOWN_PROFILE_KEYS,
+    );
+    merge_known_subtable(&mut doc, "units", updated.get("units"), KNOWN_UNITS_KEYS);
+    merge_known_subtable(&mut doc, "alerts", updated.get("alerts"), KNOWN_ALERTS_KEYS);
+
+    if let Some(aliases) = updated.get("aliases") {
+        doc.insert("aliases".to_string(), aliases.clone());
+    } else {
+        doc.remove("aliases");
+    }
+
+    let contents = toml::to_string_pretty(&doc)?;
+
+    // Write to a uniquely named temporary file in the same directory and atomically rename.
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let tmp_name = format!(
+        ".{}.{}.{}.tmp",
+        file_name,
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let write_res = (|| -> anyhow::Result<()> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut tmp_file = options.open(&tmp_path)?;
+        tmp_file.write_all(contents.as_bytes())?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        #[cfg(windows)]
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
 }

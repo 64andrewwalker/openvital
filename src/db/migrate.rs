@@ -1,10 +1,37 @@
-use anyhow::Result;
+use anyhow::{Result, bail};
 use rusqlite::Connection;
 use std::collections::HashSet;
 
 pub const SCHEMA_VERSION: i32 = 2;
 
 pub fn run(conn: &Connection) -> Result<()> {
+    struct RollbackGuard<'a> {
+        conn: &'a Connection,
+        committed: bool,
+    }
+    impl Drop for RollbackGuard<'_> {
+        fn drop(&mut self) {
+            if !self.committed {
+                let _ = self.conn.execute_batch("ROLLBACK");
+            }
+        }
+    }
+
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let mut guard = RollbackGuard {
+        conn,
+        committed: false,
+    };
+
+    let current_ver: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if current_ver > SCHEMA_VERSION {
+        bail!(
+            "unsupported database schema version {} (this build supports up to version {})",
+            current_ver,
+            SCHEMA_VERSION
+        );
+    }
+
     // v1 baseline (v0.5.0 schema) — always idempotent
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS metrics (
@@ -115,10 +142,12 @@ pub fn run(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_notes_cat_ts ON notes(category, timestamp);",
     )?;
 
-    let current_ver: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if current_ver < SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
+
+    conn.execute_batch("COMMIT")?;
+    guard.committed = true;
 
     Ok(())
 }
