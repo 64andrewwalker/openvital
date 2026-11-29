@@ -99,7 +99,8 @@ fn test_log_metric_source_overridden() {
 #[test]
 fn test_log_metric_custom_date_sets_noon_utc() {
     let (_dir, db) = common::setup_db();
-    let config = default_config();
+    let mut config = default_config();
+    config.timezone = Some("UTC".to_string());
 
     let date = NaiveDate::from_ymd_opt(2026, 1, 15).unwrap();
     let entry = LogEntry {
@@ -115,6 +116,26 @@ fn test_log_metric_custom_date_sets_noon_utc() {
 
     assert_eq!(m.timestamp.date_naive(), date);
     assert_eq!(m.timestamp.time().hour(), 12);
+
+    // With non-UTC timezone configured, custom date resolves to local noon in that timezone
+    let mut shanghai_cfg = default_config();
+    shanghai_cfg.timezone = Some("Asia/Shanghai".to_string());
+    let tz = shanghai_cfg.resolve_tz().unwrap();
+    let m2 = log_metric(
+        &db,
+        &shanghai_cfg,
+        LogEntry {
+            metric_type: "weight",
+            value: 80.0,
+            note: None,
+            tags: None,
+            source: None,
+            date: Some(date),
+        },
+    )
+    .unwrap();
+    assert_eq!(tz.date_of(m2.timestamp), date);
+    assert_eq!(tz.format_local(m2.timestamp, "%H:%M"), "12:00");
 }
 
 #[test]

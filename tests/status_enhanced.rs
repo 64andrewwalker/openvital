@@ -505,6 +505,7 @@ fn test_status_human_deduplicates_logged_today() {
 
     let status = openvital::core::status::StatusData {
         date: chrono::NaiveDate::from_ymd_opt(2026, 2, 18).unwrap(),
+        timezone: "UTC".to_string(),
         profile: ProfileStatus {
             height_cm: None,
             latest_weight_kg: None,
@@ -522,6 +523,7 @@ fn test_status_human_deduplicates_logged_today() {
             ],
             pain_alerts: vec![],
         },
+        meals: None,
         streaks: Streaks { logging_days: 1 },
         consecutive_pain_alerts: vec![],
         medications: None,

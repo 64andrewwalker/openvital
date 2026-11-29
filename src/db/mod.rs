@@ -1,7 +1,9 @@
 mod goals;
+mod meals;
 pub mod meds;
 mod metrics;
-mod migrate;
+pub mod migrate;
+mod notes;
 
 use anyhow::Result;
 use rusqlite::Connection;

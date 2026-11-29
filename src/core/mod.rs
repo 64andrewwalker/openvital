@@ -1,11 +1,15 @@
 pub mod anomaly;
+pub mod apple_health;
 pub mod context;
 pub mod export;
 pub mod goal;
 pub mod logging;
+pub mod meal;
 pub mod med;
+pub mod note;
 pub mod query;
 pub mod report;
 pub mod status;
 pub mod trend;
+pub mod tz;
 pub mod units;

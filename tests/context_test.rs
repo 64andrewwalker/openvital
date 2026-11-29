@@ -2,7 +2,6 @@ mod common;
 
 use chrono::{Duration, Local};
 use openvital::core::context;
-use openvital::db::Database;
 use openvital::models::config::Config;
 
 fn make_test_config() -> Config {

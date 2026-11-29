@@ -251,6 +251,7 @@ fn make_status(
 ) -> StatusData {
     StatusData {
         date,
+        timezone: "UTC".to_string(),
         profile: ProfileStatus {
             height_cm,
             latest_weight_kg,
@@ -261,6 +262,7 @@ fn make_status(
             logged,
             pain_alerts,
         },
+        meals: None,
         streaks: Streaks { logging_days },
         consecutive_pain_alerts,
         medications: None,

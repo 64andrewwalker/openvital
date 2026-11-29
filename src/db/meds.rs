@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::params;
 use std::str::FromStr;
 
-use crate::models::med::{Frequency, Medication, Route};
+use crate::models::med::{Frequency, MedTiming, Medication, Route};
 
 use super::Database;
 
@@ -15,6 +15,10 @@ struct MedicationRow {
     dose_unit: Option<String>,
     route: String,
     frequency: String,
+    schedule: Option<String>,
+    timing: Option<String>,
+    stock: Option<i64>,
+    refill_at: Option<i64>,
     active: bool,
     started_at: String,
     stopped_at: Option<String>,
@@ -26,6 +30,14 @@ struct MedicationRow {
 fn row_to_medication(r: MedicationRow) -> Result<Medication> {
     let route = Route::from_str(&r.route).unwrap_or(Route::Oral);
     let frequency: Frequency = r.frequency.parse()?;
+    let schedule: Vec<String> = match r.schedule {
+        Some(ref s) if !s.trim().is_empty() => serde_json::from_str(s).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let timing: Option<MedTiming> = match r.timing {
+        Some(ref t) if !t.trim().is_empty() => Some(t.parse()?),
+        _ => None,
+    };
     let started_at: DateTime<Utc> =
         DateTime::parse_from_rfc3339(&r.started_at)?.with_timezone(&Utc);
     let stopped_at: Option<DateTime<Utc>> = match r.stopped_at {
@@ -43,6 +55,10 @@ fn row_to_medication(r: MedicationRow) -> Result<Medication> {
         dose_unit: r.dose_unit,
         route,
         frequency,
+        schedule,
+        timing,
+        stock: r.stock,
+        refill_at: r.refill_at,
         active: r.active,
         started_at,
         stopped_at,
@@ -52,7 +68,7 @@ fn row_to_medication(r: MedicationRow) -> Result<Medication> {
     })
 }
 
-const SELECT_COLS: &str = "id, name, dose, dose_value, dose_unit, route, frequency, active, started_at, stopped_at, stop_reason, note, created_at";
+const SELECT_COLS: &str = "id, name, dose, dose_value, dose_unit, route, frequency, schedule, timing, stock, refill_at, active, started_at, stopped_at, stop_reason, note, created_at";
 
 macro_rules! map_row {
     ($row:expr) => {
@@ -64,21 +80,31 @@ macro_rules! map_row {
             dose_unit: $row.get(4)?,
             route: $row.get(5)?,
             frequency: $row.get(6)?,
-            active: $row.get(7)?,
-            started_at: $row.get(8)?,
-            stopped_at: $row.get(9)?,
-            stop_reason: $row.get(10)?,
-            note: $row.get(11)?,
-            created_at: $row.get(12)?,
+            schedule: $row.get(7)?,
+            timing: $row.get(8)?,
+            stock: $row.get(9)?,
+            refill_at: $row.get(10)?,
+            active: $row.get(11)?,
+            started_at: $row.get(12)?,
+            stopped_at: $row.get(13)?,
+            stop_reason: $row.get(14)?,
+            note: $row.get(15)?,
+            created_at: $row.get(16)?,
         })
     };
 }
 
 impl Database {
     pub fn insert_medication(&self, med: &Medication) -> Result<()> {
+        let schedule_json = if med.schedule.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&med.schedule)?)
+        };
+        let timing_str = med.timing.map(|t| t.to_string());
         self.conn.execute(
-            "INSERT INTO medications (id, name, dose, dose_value, dose_unit, route, frequency, active, started_at, stopped_at, stop_reason, note, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            "INSERT INTO medications (id, name, dose, dose_value, dose_unit, route, frequency, schedule, timing, stock, refill_at, active, started_at, stopped_at, stop_reason, note, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 med.id,
                 med.name,
@@ -87,6 +113,10 @@ impl Database {
                 med.dose_unit,
                 med.route.to_string(),
                 med.frequency.to_string(),
+                schedule_json,
+                timing_str,
+                med.stock,
+                med.refill_at,
                 med.active as i32,
                 med.started_at.to_rfc3339(),
                 med.stopped_at.map(|t| t.to_rfc3339()),
@@ -96,6 +126,43 @@ impl Database {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn update_medication(&self, med: &Medication) -> Result<bool> {
+        let schedule_json = if med.schedule.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&med.schedule)?)
+        };
+        let timing_str = med.timing.map(|t| t.to_string());
+        let count = self.conn.execute(
+            "UPDATE medications
+             SET dose = ?1, dose_value = ?2, dose_unit = ?3, route = ?4, frequency = ?5,
+                 schedule = ?6, timing = ?7, stock = ?8, refill_at = ?9, note = ?10
+             WHERE id = ?11",
+            params![
+                med.dose,
+                med.dose_value,
+                med.dose_unit,
+                med.route.to_string(),
+                med.frequency.to_string(),
+                schedule_json,
+                timing_str,
+                med.stock,
+                med.refill_at,
+                med.note,
+                med.id,
+            ],
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn update_medication_stock(&self, id: &str, new_stock: i64) -> Result<bool> {
+        let count = self.conn.execute(
+            "UPDATE medications SET stock = ?1 WHERE id = ?2",
+            params![new_stock, id],
+        )?;
+        Ok(count > 0)
     }
 
     pub fn get_medication_by_name(&self, name: &str) -> Result<Option<Medication>> {

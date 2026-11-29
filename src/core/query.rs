@@ -1,5 +1,5 @@
 use anyhow::Result;
-use chrono::{Local, NaiveDate};
+use chrono::NaiveDate;
 
 use crate::db::Database;
 use crate::models::config::Config;
@@ -16,7 +16,7 @@ pub enum ShowResult {
     },
 }
 
-/// Query metrics by type or date.
+/// Query metrics by type or date, respecting configured timezone.
 pub fn show(
     db: &Database,
     config: &Config,
@@ -24,15 +24,17 @@ pub fn show(
     last: Option<u32>,
     date: Option<NaiveDate>,
 ) -> Result<ShowResult> {
-    // `show today` or `show` with no args → today's entries
+    let tz = config.resolve_tz()?;
+
+    // `show today` or `show` with no args → today's entries in configured timezone
     if metric_type == Some("today") || (metric_type.is_none() && date.is_none()) {
-        let d = date.unwrap_or_else(|| Local::now().date_naive());
-        let entries = db.query_by_date(d)?;
+        let d = date.unwrap_or_else(|| tz.today());
+        let entries = db.query_by_date_in_tz(d, &tz)?;
         return Ok(ShowResult::ByDate { date: d, entries });
     }
 
     if let Some(d) = date {
-        let entries = db.query_by_date(d)?;
+        let entries = db.query_by_date_in_tz(d, &tz)?;
         return Ok(ShowResult::ByDate { date: d, entries });
     }
 

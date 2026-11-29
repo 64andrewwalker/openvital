@@ -1,5 +1,6 @@
-use anyhow::Result;
-use chrono::{NaiveDate, TimeZone, Utc};
+use anyhow::{Result, bail};
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::Serialize;
 
 use crate::db::Database;
 use crate::models::config::Config;
@@ -15,30 +16,139 @@ pub struct LogEntry<'a> {
     pub date: Option<NaiveDate>,
 }
 
-/// Log a single metric. Returns the created Metric.
-pub fn log_metric(db: &Database, config: &Config, entry: LogEntry<'_>) -> Result<Metric> {
+/// Parameters for partially editing an existing metric entry.
+pub struct EditLogParams<'a> {
+    pub value: Option<f64>,
+    pub note: Option<&'a str>,
+    pub tags: Option<&'a str>,
+    pub date: Option<&'a str>,
+}
+
+/// Result of `log purge`.
+#[derive(Debug, Serialize)]
+pub struct PurgeResult {
+    pub dry_run: bool,
+    pub before: String,
+    pub timezone: String,
+    pub matched: usize,
+    pub deleted: usize,
+}
+
+/// Log a single metric with an explicit optional UTC timestamp (or local date via `LogEntry.date`).
+pub fn log_metric_with_timestamp(
+    db: &Database,
+    config: &Config,
+    entry: LogEntry<'_>,
+    timestamp_override: Option<DateTime<Utc>>,
+) -> Result<Metric> {
+    let tz = config.resolve_tz()?;
     let resolved = config.resolve_alias(entry.metric_type);
     let mut m = Metric::new(resolved, entry.value);
     if let Some(n) = entry.note {
         m.note = Some(n.to_string());
     }
     if let Some(t) = entry.tags {
-        m.tags = t.split(',').map(|s| s.trim().to_string()).collect();
+        m.tags = t
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
     }
     if let Some(s) = entry.source {
         m.source = s.to_string();
     }
-    if let Some(d) = entry.date
-        && let Some(dt) = d.and_hms_opt(12, 0, 0)
-    {
-        m.timestamp = Utc.from_utc_datetime(&dt);
+    if let Some(ts) = timestamp_override {
+        m.timestamp = ts;
+    } else if let Some(d) = entry.date {
+        m.timestamp = tz.local_date_to_utc_noon(d);
     }
     db.insert_metric(&m)?;
     Ok(m)
 }
 
+/// Log a single metric. Returns the created Metric.
+pub fn log_metric(db: &Database, config: &Config, entry: LogEntry<'_>) -> Result<Metric> {
+    log_metric_with_timestamp(db, config, entry, None)
+}
+
+/// Partially update an existing metric entry by ID, preserving untouched fields.
+pub fn edit_metric(
+    db: &Database,
+    config: &Config,
+    id: &str,
+    params: EditLogParams<'_>,
+) -> Result<Metric> {
+    let tz = config.resolve_tz()?;
+    let mut m = db
+        .get_metric_by_id(id)?
+        .ok_or_else(|| anyhow::anyhow!("log entry not found: {}", id))?;
+
+    if let Some(raw_val) = params.value {
+        m.value = crate::core::units::from_input(raw_val, &m.metric_type, &config.units);
+    }
+    if let Some(note) = params.note {
+        m.note = if note.is_empty() {
+            None
+        } else {
+            Some(note.to_string())
+        };
+    }
+    if let Some(tags) = params.tags {
+        m.tags = tags
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(date_str) = params.date {
+        m.timestamp = tz.parse_date_or_timestamp(date_str)?;
+    }
+
+    db.update_metric(&m)?;
+    Ok(m)
+}
+
+/// Delete a single metric entry by ID. Errors cleanly if not found.
+pub fn delete_metric(db: &Database, id: &str) -> Result<()> {
+    if !db.delete_metric(id)? {
+        bail!("log entry not found: {}", id);
+    }
+    Ok(())
+}
+
+/// Purge metric entries strictly before `before` (local calendar date in configured timezone).
+/// Without `confirmed`, performs a safe dry-run and deletes nothing.
+pub fn purge_metrics(
+    db: &Database,
+    config: &Config,
+    before: NaiveDate,
+    confirmed: bool,
+) -> Result<PurgeResult> {
+    let tz = config.resolve_tz()?;
+    if !confirmed {
+        let matched = db.count_metrics_before(before, &tz)?;
+        Ok(PurgeResult {
+            dry_run: true,
+            before: before.to_string(),
+            timezone: tz.name(),
+            matched,
+            deleted: 0,
+        })
+    } else {
+        let deleted = db.delete_metrics_before(before, &tz)?;
+        Ok(PurgeResult {
+            dry_run: false,
+            before: before.to_string(),
+            timezone: tz.name(),
+            matched: deleted,
+            deleted,
+        })
+    }
+}
+
 /// Log a blood pressure compound value (e.g., "120/80").
 /// Parses the value, converts units, and creates two metric entries (systolic + diastolic).
+#[allow(clippy::too_many_arguments)]
 pub fn log_blood_pressure(
     db: &Database,
     config: &Config,
@@ -47,6 +157,20 @@ pub fn log_blood_pressure(
     tags: Option<&str>,
     source: Option<&str>,
     date: Option<NaiveDate>,
+) -> Result<(Metric, Metric)> {
+    log_blood_pressure_with_timestamp(db, config, value_str, note, tags, source, date, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn log_blood_pressure_with_timestamp(
+    db: &Database,
+    config: &Config,
+    value_str: &str,
+    note: Option<&str>,
+    tags: Option<&str>,
+    source: Option<&str>,
+    date: Option<NaiveDate>,
+    timestamp_override: Option<DateTime<Utc>>,
 ) -> Result<(Metric, Metric)> {
     let parts: Vec<&str> = value_str.split('/').collect();
     if parts.len() != 2 {
@@ -62,7 +186,7 @@ pub fn log_blood_pressure(
     let sys_metric = crate::core::units::from_input(systolic, "bp_systolic", &config.units);
     let dia_metric = crate::core::units::from_input(diastolic, "bp_diastolic", &config.units);
 
-    let m1 = log_metric(
+    let m1 = log_metric_with_timestamp(
         db,
         config,
         LogEntry {
@@ -73,8 +197,9 @@ pub fn log_blood_pressure(
             source,
             date,
         },
+        timestamp_override,
     )?;
-    let m2 = log_metric(
+    let m2 = log_metric_with_timestamp(
         db,
         config,
         LogEntry {
@@ -85,6 +210,7 @@ pub fn log_blood_pressure(
             source,
             date,
         },
+        timestamp_override,
     )?;
     Ok((m1, m2))
 }

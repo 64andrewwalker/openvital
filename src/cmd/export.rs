@@ -1,7 +1,8 @@
 use anyhow::Result;
 use chrono::NaiveDate;
+use std::path::Path;
 
-use openvital::core::export;
+use openvital::core::{apple_health, export};
 use openvital::db::Database;
 use openvital::models::config::Config;
 use openvital::output;
@@ -42,11 +43,36 @@ pub fn run_export(
 }
 
 pub fn run_import(source: &str, file_path: &str, human: bool) -> Result<()> {
+    let config = Config::load()?;
     let db = Database::open(&Config::db_path())?;
-    let content = std::fs::read_to_string(file_path)?;
 
     match source {
+        "apple-health" | "apple_health" => {
+            let res = apple_health::import_file(&db, &config, Path::new(file_path))?;
+            if human {
+                println!(
+                    "Imported {} Apple Health entries ({} duplicate(s) skipped) from {}",
+                    res.imported, res.skipped_duplicates, file_path
+                );
+                for (k, v) in &res.by_type {
+                    println!("  {}: {}", k, v);
+                }
+            } else {
+                let out = output::success(
+                    "import",
+                    serde_json::json!({
+                        "source": "apple-health",
+                        "file": file_path,
+                        "imported": res.imported,
+                        "skipped_duplicates": res.skipped_duplicates,
+                        "by_type": res.by_type,
+                    }),
+                );
+                println!("{}", serde_json::to_string(&out)?);
+            }
+        }
         "json" => {
+            let content = std::fs::read_to_string(file_path)?;
             let (metric_count, med_count) = export::import_json_auto(&db, &content)?;
             if human {
                 println!(
@@ -62,6 +88,7 @@ pub fn run_import(source: &str, file_path: &str, human: bool) -> Result<()> {
             }
         }
         "csv" => {
+            let content = std::fs::read_to_string(file_path)?;
             let count = export::import_csv(&db, &content)?;
             if human {
                 println!("Imported {} entries from {}", count, file_path);
@@ -73,7 +100,10 @@ pub fn run_import(source: &str, file_path: &str, human: bool) -> Result<()> {
                 println!("{}", serde_json::to_string(&out)?);
             }
         }
-        other => anyhow::bail!("unsupported import source: {} (expected csv/json)", other),
+        other => anyhow::bail!(
+            "unsupported import source: {} (expected csv, json, or apple-health)",
+            other
+        ),
     }
     Ok(())
 }

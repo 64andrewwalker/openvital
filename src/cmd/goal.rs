@@ -39,10 +39,11 @@ pub fn run_set(
 
 pub fn run_status(metric_type: Option<&str>, human: bool) -> Result<()> {
     let config = Config::load()?;
+    let tz = config.resolve_tz()?;
     let resolved = metric_type.map(|t| config.resolve_alias(t));
     let db = Database::open(&Config::db_path())?;
 
-    let statuses = openvital::core::goal::goal_status(&db, resolved.as_deref())?;
+    let statuses = openvital::core::goal::goal_status_in_tz(&db, resolved.as_deref(), &tz)?;
 
     if human {
         if statuses.is_empty() {

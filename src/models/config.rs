@@ -2,8 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
     #[serde(default)]
     pub profile: Profile,
     #[serde(default)]
@@ -14,17 +16,31 @@ pub struct Config {
     pub alerts: Alerts,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Profile {
     pub height_cm: Option<f64>,
     pub birth_year: Option<u16>,
     pub gender: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calorie_budget: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protein_target_g: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fat_limit_g: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fruit_limit_g: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dietary_rules: Vec<String>,
     #[serde(default)]
     pub conditions: Vec<String>,
     pub primary_exercise: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Units {
     #[serde(default = "default_system")]
     pub system: String,
@@ -82,7 +98,7 @@ impl Units {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Alerts {
     pub pain_threshold: u8,
     pub pain_consecutive_days: u8,
@@ -173,6 +189,11 @@ impl Config {
         m.insert("cal".into(), "calories_in".into());
         m.insert("st".into(), "screen_time".into());
         m
+    }
+
+    /// Resolve the effective timezone from config (or system local timezone if unset/empty).
+    pub fn resolve_tz(&self) -> anyhow::Result<crate::core::tz::AppTz> {
+        crate::core::tz::AppTz::resolve(self.timezone.as_deref())
     }
 
     pub fn data_dir() -> PathBuf {

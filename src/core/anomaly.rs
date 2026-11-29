@@ -1,24 +1,46 @@
 use std::collections::HashSet;
 
 use anyhow::Result;
-use chrono::{Duration, Local};
+use chrono::{Duration, NaiveDate};
 
+use crate::core::tz::AppTz;
 use crate::db::Database;
 use crate::models::anomaly::{
     Anomaly, AnomalyPeriod, AnomalyResult, Baseline, Bounds, Severity, Threshold,
 };
 
-/// Minimum data points required to compute a meaningful baseline.
 const MIN_DATA_POINTS: usize = 7;
 
-/// Detect anomalies across one or all metric types.
+/// Detect anomalies across one or all metric types (system local timezone).
 pub fn detect(
     db: &Database,
     metric_type: Option<&str>,
     baseline_days: u32,
     threshold: Threshold,
 ) -> Result<AnomalyResult> {
-    let today = Local::now().date_naive();
+    let tz = AppTz::system_local();
+    detect_in_tz(db, metric_type, baseline_days, threshold, &tz)
+}
+
+/// Detect anomalies across one or all metric types in `tz`.
+pub fn detect_in_tz(
+    db: &Database,
+    metric_type: Option<&str>,
+    baseline_days: u32,
+    threshold: Threshold,
+    tz: &AppTz,
+) -> Result<AnomalyResult> {
+    detect_for_date_in_tz(db, metric_type, baseline_days, threshold, tz.today(), tz)
+}
+
+pub fn detect_for_date_in_tz(
+    db: &Database,
+    metric_type: Option<&str>,
+    baseline_days: u32,
+    threshold: Threshold,
+    today: NaiveDate,
+    tz: &AppTz,
+) -> Result<AnomalyResult> {
     let baseline_start = today - Duration::days(baseline_days as i64);
 
     let types_to_scan: Vec<String> = if let Some(t) = metric_type {
@@ -32,14 +54,7 @@ pub fn detect(
     let mut clean_types = Vec::new();
 
     for metric in &types_to_scan {
-        // Widen the query by ±1 day to capture entries near day boundaries
-        // (UTC storage vs local timezone). In-memory filters below use local
-        // timezone for correct classification.
-        let entries = db.query_all(
-            Some(metric),
-            Some(baseline_start - Duration::days(1)),
-            Some(today + Duration::days(1)),
-        )?;
+        let entries = db.query_all_in_tz(Some(metric), Some(baseline_start), Some(today), tz)?;
 
         if entries.len() < MIN_DATA_POINTS {
             continue;
@@ -47,11 +62,10 @@ pub fn detect(
 
         scanned_types.push(metric.clone());
 
-        // Separate today's entries from baseline (filter by local date)
         let baseline_values: Vec<f64> = entries
             .iter()
             .filter(|e| {
-                let d = e.timestamp.with_timezone(&Local).date_naive();
+                let d = tz.date_of(e.timestamp);
                 d >= baseline_start && d < today
             })
             .map(|e| e.value)
@@ -66,14 +80,12 @@ pub fn detect(
         let lower = baseline.q1 - factor * baseline.iqr;
         let upper = baseline.q3 + factor * baseline.iqr;
 
-        // Check today's entries against baseline
         let today_entries: Vec<_> = entries
             .iter()
-            .filter(|e| e.timestamp.with_timezone(&Local).date_naive() == today)
+            .filter(|e| tz.date_of(e.timestamp) == today)
             .collect();
 
         if today_entries.is_empty() {
-            // Nothing logged today — neither anomalous nor clean
             continue;
         }
 
@@ -151,7 +163,6 @@ pub fn detect(
     })
 }
 
-/// Compute IQR-based baseline statistics.
 fn compute_baseline(values: &[f64]) -> Baseline {
     let mut sorted = values.to_vec();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -169,7 +180,6 @@ fn compute_baseline(values: &[f64]) -> Baseline {
     }
 }
 
-/// Compute percentile using linear interpolation.
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -187,10 +197,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     }
 }
 
-/// Determine severity based on how far the value is from bounds.
 fn compute_severity(value: f64, baseline: &Baseline, deviation: &str) -> Severity {
-    // Use IQR as normalizer, but fall back to 1% of median for zero-IQR baselines
-    // (common when a metric has constant values, e.g., fixed medication doses).
     let normalizer = baseline.iqr.max(baseline.median.abs() * 0.01).max(0.01);
     let distance = if deviation == "above" {
         (value - baseline.q3) / normalizer
@@ -263,7 +270,6 @@ mod tests {
             q3: 72.0,
             iqr: 0.0,
         };
-        // A tiny deviation of 0.1 from a zero-IQR baseline should NOT be Alert
         let severity = compute_severity(72.1, &baseline, "above");
         assert!(
             !matches!(severity, Severity::Alert),

@@ -3,6 +3,8 @@ use chrono::NaiveDate;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 
+use crate::core::meal::PeriodMealSummary;
+use crate::core::tz::AppTz;
 use crate::db::Database;
 
 #[derive(Debug, Serialize)]
@@ -12,6 +14,8 @@ pub struct ReportResult {
     pub days_with_entries: u32,
     pub total_entries: u32,
     pub metrics: Vec<MetricSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meals: Option<PeriodMealSummary>,
 }
 
 #[derive(Debug, Serialize)]
@@ -25,9 +29,21 @@ pub struct MetricSummary {
     pub unit: String,
 }
 
-/// Generate a comprehensive report for the given date range.
+/// Generate a comprehensive report for the given date range (system local timezone).
 pub fn generate(db: &Database, from: NaiveDate, to: NaiveDate) -> Result<ReportResult> {
-    let entries = db.query_by_date_range(from, to)?;
+    let tz = AppTz::system_local();
+    generate_in_tz(db, from, to, &tz)
+}
+
+/// Generate a comprehensive report for the given date range in `tz`.
+pub fn generate_in_tz(
+    db: &Database,
+    from: NaiveDate,
+    to: NaiveDate,
+    tz: &AppTz,
+) -> Result<ReportResult> {
+    let entries = db.query_by_date_range_in_tz(from, to, tz)?;
+    let meals = crate::core::meal::summarize_period_in_tz(db, from, to, tz)?;
 
     if entries.is_empty() {
         return Ok(ReportResult {
@@ -36,14 +52,13 @@ pub fn generate(db: &Database, from: NaiveDate, to: NaiveDate) -> Result<ReportR
             days_with_entries: 0,
             total_entries: 0,
             metrics: Vec::new(),
+            meals,
         });
     }
 
-    // Count distinct days
     let distinct_days: HashSet<NaiveDate> =
-        entries.iter().map(|e| e.timestamp.date_naive()).collect();
+        entries.iter().map(|e| tz.date_of(e.timestamp)).collect();
 
-    // Group by metric type
     let mut grouped: BTreeMap<String, Vec<(f64, String)>> = BTreeMap::new();
     for entry in &entries {
         grouped
@@ -79,5 +94,6 @@ pub fn generate(db: &Database, from: NaiveDate, to: NaiveDate) -> Result<ReportR
         days_with_entries: distinct_days.len() as u32,
         total_entries: entries.len() as u32,
         metrics,
+        meals,
     })
 }

@@ -1,15 +1,16 @@
 use anyhow::{Result, bail};
-use chrono::{Datelike, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::core::tz::AppTz;
 use crate::db::Database;
 use crate::models::config::Config;
-use crate::models::med::{Frequency, Medication, Route, parse_dose};
+use crate::models::med::{Frequency, MedTiming, Medication, Route, parse_dose};
 use crate::models::metric::{Category, Metric};
 
 // ---------------------------------------------------------------------------
-// Adherence structs
+// Adherence & Due structs
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
@@ -18,6 +19,15 @@ pub struct MedStatus {
     pub dose: Option<String>,
     pub route: String,
     pub frequency: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedule: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stock: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refill_at: Option<i64>,
+    pub low_stock: bool,
     pub required_today: Option<u32>,
     pub taken_today: u32,
     pub adherent_today: Option<bool>,
@@ -35,11 +45,36 @@ pub struct DayAdherence {
     pub adherent: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DueMedication {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dose: Option<String>,
+    pub route: String,
+    pub frequency: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedule: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub due_slots: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing: Option<String>,
+    pub required_today: u32,
+    pub taken_today: u32,
+    pub remaining_doses: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stock: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refill_at: Option<i64>,
+    pub low_stock: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
-// AddMedicationParams
+// Param structs
 // ---------------------------------------------------------------------------
 
-/// Parameters for adding a new medication.
+/// Parameters for adding a new medication (kept backward-compatible with v0.5.0 callers).
 pub struct AddMedicationParams<'a> {
     pub name: &'a str,
     pub dose: Option<&'a str>,
@@ -49,15 +84,66 @@ pub struct AddMedicationParams<'a> {
     pub started: Option<NaiveDate>,
 }
 
+/// Extended options for v0.6.0 medication scheduling & stock tracking.
+#[derive(Default)]
+pub struct MedExtraOptions<'a> {
+    pub schedule: Option<&'a str>,
+    pub timing: Option<&'a str>,
+    pub stock: Option<i64>,
+    pub refill_at: Option<i64>,
+}
+
+/// Parameters for partially editing an existing active medication.
+#[derive(Default)]
+pub struct EditMedicationParams<'a> {
+    pub dose: Option<&'a str>,
+    pub freq: Option<&'a str>,
+    pub route: Option<&'a str>,
+    pub note: Option<&'a str>,
+    pub schedule: Option<&'a str>,
+    pub timing: Option<&'a str>,
+    pub stock: Option<i64>,
+    pub refill_at: Option<i64>,
+}
+
+fn parse_schedule(raw: Option<&str>) -> Vec<String> {
+    raw.map(|s| {
+        s.split(',')
+            .map(|p| p.trim().to_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn validate_non_neg_count(name: &str, v: Option<i64>) -> Result<Option<i64>> {
+    if let Some(n) = v
+        && n < 0
+    {
+        bail!("{name} must be a non-negative integer");
+    }
+    Ok(v)
+}
+
 // ---------------------------------------------------------------------------
 // add_medication
 // ---------------------------------------------------------------------------
 
 pub fn add_medication(
     db: &Database,
-    _config: &Config,
+    config: &Config,
     params: AddMedicationParams<'_>,
 ) -> Result<Medication> {
+    add_medication_with_options(db, config, params, MedExtraOptions::default())
+}
+
+pub fn add_medication_with_options(
+    db: &Database,
+    config: &Config,
+    params: AddMedicationParams<'_>,
+    extra: MedExtraOptions<'_>,
+) -> Result<Medication> {
+    let tz = config.resolve_tz()?;
     let frequency: Frequency = params.freq.parse()?;
     let route_parsed: Route = params
         .route
@@ -65,9 +151,20 @@ pub fn add_medication(
         .parse()
         .unwrap_or(Route::Oral);
     let parsed = parse_dose(params.dose);
+    let timing: Option<MedTiming> = match extra.timing {
+        Some(t) if !t.trim().is_empty() => Some(t.parse()?),
+        _ => None,
+    };
+    let schedule = parse_schedule(extra.schedule);
+    let stock = validate_non_neg_count("--stock", extra.stock)?;
+    let refill_at = validate_non_neg_count("--refill-at", extra.refill_at)?;
 
     let mut med = Medication::new(params.name, frequency);
     med.route = route_parsed;
+    med.schedule = schedule;
+    med.timing = timing;
+    med.stock = stock;
+    med.refill_at = refill_at;
 
     if let Some(d) = params.dose {
         med.dose = Some(d.to_string());
@@ -79,10 +176,8 @@ pub fn add_medication(
         med.note = Some(n.to_string());
     }
 
-    if let Some(d) = params.started
-        && let Some(dt) = d.and_hms_opt(12, 0, 0)
-    {
-        med.started_at = Utc.from_utc_datetime(&dt);
+    if let Some(d) = params.started {
+        med.started_at = tz.local_date_to_utc_noon(d);
     }
 
     match db.insert_medication(&med) {
@@ -101,6 +196,65 @@ pub fn add_medication(
 }
 
 // ---------------------------------------------------------------------------
+// edit_medication
+// ---------------------------------------------------------------------------
+
+pub fn edit_medication(
+    db: &Database,
+    config: &Config,
+    name: &str,
+    params: EditMedicationParams<'_>,
+) -> Result<Medication> {
+    let resolved = config.resolve_alias(name);
+    let mut med = db
+        .get_medication_by_name(&resolved)?
+        .ok_or_else(|| anyhow::anyhow!("Active medication '{}' not found.", resolved))?;
+
+    if let Some(d) = params.dose {
+        let parsed = parse_dose(Some(d));
+        med.dose = if d.is_empty() {
+            None
+        } else {
+            Some(d.to_string())
+        };
+        med.dose_value = parsed.value;
+        med.dose_unit = Some(parsed.unit);
+    }
+    if let Some(f) = params.freq {
+        med.frequency = f.parse()?;
+    }
+    if let Some(r) = params.route {
+        med.route = r.parse().unwrap_or(Route::Oral);
+    }
+    if let Some(n) = params.note {
+        med.note = if n.is_empty() {
+            None
+        } else {
+            Some(n.to_string())
+        };
+    }
+    if let Some(s) = params.schedule {
+        med.schedule = parse_schedule(Some(s));
+    }
+    if let Some(t) = params.timing {
+        med.timing = if t.trim().is_empty() {
+            None
+        } else {
+            Some(t.parse()?)
+        };
+    }
+    if let Some(st) = validate_non_neg_count("--stock", params.stock)? {
+        med.stock = Some(st);
+    }
+    if let Some(ra) = validate_non_neg_count("--refill-at", params.refill_at)? {
+        med.refill_at = Some(ra);
+    }
+
+    db.update_medication(&med)?;
+    Ok(med)
+}
+
+// ---------------------------------------------------------------------------
 // take_medication
 // ---------------------------------------------------------------------------
 
@@ -113,10 +267,24 @@ pub fn take_medication(
     tags: Option<&str>,
     date: Option<NaiveDate>,
 ) -> Result<(Metric, Medication)> {
+    let tz = config.resolve_tz()?;
+    let ts = date.map(|d| tz.local_date_to_utc_noon(d));
+    take_medication_with_timestamp(db, config, name, dose_override, note, tags, ts)
+}
+
+pub fn take_medication_with_timestamp(
+    db: &Database,
+    config: &Config,
+    name: &str,
+    dose_override: Option<&str>,
+    note: Option<&str>,
+    tags: Option<&str>,
+    timestamp_override: Option<DateTime<Utc>>,
+) -> Result<(Metric, Medication)> {
     let resolved = config.resolve_alias(name);
 
     // Look up medication: active first, then any
-    let medication = match db.get_medication_by_name(&resolved)? {
+    let mut medication = match db.get_medication_by_name(&resolved)? {
         Some(m) => m,
         None => match db.get_medication_by_name_any(&resolved)? {
             Some(m) => m,
@@ -144,18 +312,16 @@ pub fn take_medication(
         (None, false, None) => None,
     };
 
-    // Build timestamp
-    let timestamp = if let Some(d) = date
-        && let Some(dt) = d.and_hms_opt(12, 0, 0)
-    {
-        Utc.from_utc_datetime(&dt)
-    } else {
-        Utc::now()
-    };
+    let timestamp = timestamp_override.unwrap_or_else(Utc::now);
 
     // Build tags
     let parsed_tags: Vec<String> = tags
-        .map(|t| t.split(',').map(|s| s.trim().to_string()).collect())
+        .map(|t| {
+            t.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
         .unwrap_or_default();
 
     // Build metric struct directly (NOT Metric::new) to set category correctly
@@ -173,11 +339,18 @@ pub fn take_medication(
 
     db.insert_metric(&metric)?;
 
+    // Decrement stock if tracked (clamped at 0)
+    if let Some(current_stock) = medication.stock {
+        let new_stock = (current_stock - 1).max(0);
+        db.update_medication_stock(&medication.id, new_stock)?;
+        medication.stock = Some(new_stock);
+    }
+
     Ok((metric, medication))
 }
 
 // ---------------------------------------------------------------------------
-// stop_medication
+// stop_medication / remove_medication / list_medications
 // ---------------------------------------------------------------------------
 
 pub fn stop_medication(
@@ -186,31 +359,165 @@ pub fn stop_medication(
     reason: Option<&str>,
     date: Option<NaiveDate>,
 ) -> Result<bool> {
-    let stopped_at = if let Some(d) = date
-        && let Some(dt) = d.and_hms_opt(12, 0, 0)
-    {
-        Utc.from_utc_datetime(&dt)
-    } else {
-        Utc::now()
-    };
+    let tz = AppTz::system_local();
+    stop_medication_in_tz(db, name, reason, date, &tz)
+}
+
+pub fn stop_medication_in_tz(
+    db: &Database,
+    name: &str,
+    reason: Option<&str>,
+    date: Option<NaiveDate>,
+    tz: &AppTz,
+) -> Result<bool> {
+    let stopped_at = date
+        .map(|d| tz.local_date_to_utc_noon(d))
+        .unwrap_or_else(Utc::now);
 
     db.stop_medication(name, stopped_at, reason)
 }
-
-// ---------------------------------------------------------------------------
-// remove_medication
-// ---------------------------------------------------------------------------
 
 pub fn remove_medication(db: &Database, name: &str) -> Result<bool> {
     db.remove_medication(name)
 }
 
-// ---------------------------------------------------------------------------
-// list_medications
-// ---------------------------------------------------------------------------
-
 pub fn list_medications(db: &Database, include_stopped: bool) -> Result<Vec<Medication>> {
     db.list_medications(include_stopped)
+}
+
+// ---------------------------------------------------------------------------
+// due_medications
+// ---------------------------------------------------------------------------
+
+/// Compute medications / scheduled doses due on `date` (defaulting to today in `tz`)
+/// that have not yet been completely taken.
+pub fn due_medications(
+    db: &Database,
+    config: &Config,
+    date: Option<NaiveDate>,
+) -> Result<(NaiveDate, Vec<DueMedication>)> {
+    let tz = config.resolve_tz()?;
+    let target_date = date.unwrap_or_else(|| tz.today());
+    let due = due_medications_in_tz(db, target_date, &tz)?;
+    Ok((target_date, due))
+}
+
+pub fn due_medications_in_tz(
+    db: &Database,
+    date: NaiveDate,
+    tz: &AppTz,
+) -> Result<Vec<DueMedication>> {
+    let meds = db.list_medications(false)?;
+    if meds.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let day_entries = db.query_by_date_in_tz(date, tz)?;
+    let mut due = Vec::new();
+
+    for med in &meds {
+        if med.frequency == Frequency::AsNeeded {
+            continue;
+        }
+        let started_date = tz.date_of(med.started_at);
+        if date < started_date {
+            continue;
+        }
+        if let Some(stopped) = med.stopped_at
+            && date > tz.date_of(stopped)
+        {
+            continue;
+        }
+
+        if med.frequency == Frequency::Weekly {
+            let weekday = date.weekday().num_days_from_monday();
+            let week_start = date - chrono::Duration::days(weekday as i64);
+            let week_entries = db.query_by_date_range_in_tz(week_start, date, tz)?;
+            let taken_week = week_entries
+                .iter()
+                .filter(|m| m.metric_type == med.name && m.source == "med_take")
+                .count() as u32;
+            if taken_week < 1 {
+                due.push(DueMedication {
+                    name: med.name.clone(),
+                    dose: med.dose.clone(),
+                    route: med.route.to_string(),
+                    frequency: med.frequency.to_string(),
+                    schedule: med.schedule.clone(),
+                    due_slots: med.schedule.clone(),
+                    timing: med.timing.map(|t| t.to_string()),
+                    required_today: 1,
+                    taken_today: taken_week,
+                    remaining_doses: 1,
+                    stock: med.stock,
+                    refill_at: med.refill_at,
+                    low_stock: med.is_low_stock(),
+                    note: med.note.clone(),
+                });
+            }
+            continue;
+        }
+
+        let required_today = if !med.schedule.is_empty() {
+            (med.schedule.len() as u32).max(med.frequency.required_per_day().unwrap_or(1))
+        } else {
+            med.frequency.required_per_day().unwrap_or(1)
+        };
+
+        let med_takes: Vec<&Metric> = day_entries
+            .iter()
+            .filter(|m| m.metric_type == med.name && m.source == "med_take")
+            .collect();
+        let taken_today = med_takes.len() as u32;
+
+        if taken_today >= required_today {
+            continue;
+        }
+
+        // Compute remaining schedule slots: match tagged slots first, then consume remaining in order.
+        let due_slots = if !med.schedule.is_empty() {
+            let mut remaining_slots = med.schedule.clone();
+            let mut untagged_takes = 0usize;
+            for take in &med_takes {
+                let mut matched = false;
+                for tag in &take.tags {
+                    let t_lower = tag.to_lowercase();
+                    if let Some(pos) = remaining_slots.iter().position(|s| s == &t_lower) {
+                        remaining_slots.remove(pos);
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    untagged_takes += 1;
+                }
+            }
+            let drop_n = untagged_takes.min(remaining_slots.len());
+            remaining_slots.drain(0..drop_n);
+            remaining_slots
+        } else {
+            Vec::new()
+        };
+
+        due.push(DueMedication {
+            name: med.name.clone(),
+            dose: med.dose.clone(),
+            route: med.route.to_string(),
+            frequency: med.frequency.to_string(),
+            schedule: med.schedule.clone(),
+            due_slots,
+            timing: med.timing.map(|t| t.to_string()),
+            required_today,
+            taken_today,
+            remaining_doses: required_today - taken_today,
+            stock: med.stock,
+            refill_at: med.refill_at,
+            low_stock: med.is_low_stock(),
+            note: med.note.clone(),
+        });
+    }
+
+    Ok(due)
 }
 
 // ---------------------------------------------------------------------------
@@ -221,6 +528,16 @@ pub fn adherence_status(
     db: &Database,
     name: Option<&str>,
     last_days: u32,
+) -> Result<Vec<MedStatus>> {
+    let tz = AppTz::system_local();
+    adherence_status_in_tz(db, name, last_days, &tz)
+}
+
+pub fn adherence_status_in_tz(
+    db: &Database,
+    name: Option<&str>,
+    last_days: u32,
+    tz: &AppTz,
 ) -> Result<Vec<MedStatus>> {
     let meds = if let Some(n) = name {
         match db.get_medication_by_name(n)? {
@@ -235,7 +552,8 @@ pub fn adherence_status(
     };
 
     let single_med = name.is_some();
-    let today = Utc::now().date_naive();
+    let today = tz.today();
+    let today_entries = db.query_by_date_in_tz(today, tz)?;
 
     let mut results = Vec::new();
     for med in &meds {
@@ -243,27 +561,23 @@ pub fn adherence_status(
         let is_as_needed = med.frequency == Frequency::AsNeeded;
         let is_weekly = med.frequency == Frequency::Weekly;
 
-        // Count today's intakes
-        let today_entries = db.query_by_date(today)?;
         let taken_today = today_entries
             .iter()
             .filter(|m| m.metric_type == med.name && m.source == "med_take")
             .count() as u32;
 
-        // required_today
         let required_today = if is_weekly || is_as_needed {
             None
         } else {
             required_per_day
         };
 
-        // adherent_today
         let adherent_today = if is_as_needed {
             None
         } else if is_weekly {
             let weekday = today.weekday().num_days_from_monday();
             let week_start = today - chrono::Duration::days(weekday as i64);
-            let week_entries = db.query_by_date_range(week_start, today)?;
+            let week_entries = db.query_by_date_range_in_tz(week_start, today, tz)?;
             let taken_this_week = week_entries
                 .iter()
                 .filter(|m| m.metric_type == med.name && m.source == "med_take")
@@ -273,17 +587,14 @@ pub fn adherence_status(
             Some(taken_today >= required_per_day.unwrap_or(0))
         };
 
-        // Compute streak and adherence over last N days
         let (streak_days, adherence_7d, adherence_30d, adherence_history) = if is_as_needed {
             (None, None, None, None)
         } else {
-            let started_date = med.started_at.date_naive();
-            let stopped_date = med.stopped_at.map(|t| t.date_naive());
+            let started_date = tz.date_of(med.started_at);
+            let stopped_date = med.stopped_at.map(|t| tz.date_of(t));
 
-            // Streak: count backward from today
             let mut streak = 0u32;
             if is_weekly {
-                // For weekly: iterate week by week
                 let weekday = today.weekday().num_days_from_monday();
                 let mut week_start = today - chrono::Duration::days(weekday as i64);
                 loop {
@@ -296,7 +607,7 @@ pub fn adherence_status(
                         break;
                     }
                     let week_end = week_start + chrono::Duration::days(6);
-                    let entries = db.query_by_date_range(week_start, week_end)?;
+                    let entries = db.query_by_date_range_in_tz(week_start, week_end, tz)?;
                     let taken = entries
                         .iter()
                         .filter(|m| m.metric_type == med.name && m.source == "med_take")
@@ -319,7 +630,7 @@ pub fn adherence_status(
                     {
                         break;
                     }
-                    let day_adherent = check_day_adherent(db, &med.name, day, &med.frequency)?;
+                    let day_adherent = check_day_adherent(db, &med.name, day, &med.frequency, tz)?;
                     if day_adherent {
                         streak += 1;
                     } else {
@@ -328,7 +639,6 @@ pub fn adherence_status(
                 }
             }
 
-            // 7-day adherence
             let adh_7d = compute_adherence_window(
                 db,
                 &med.name,
@@ -337,9 +647,9 @@ pub fn adherence_status(
                 7,
                 started_date,
                 stopped_date,
+                tz,
             )?;
 
-            // 30-day adherence (only for single med)
             let adh_30d = if single_med {
                 compute_adherence_window(
                     db,
@@ -349,16 +659,15 @@ pub fn adherence_status(
                     30,
                     started_date,
                     stopped_date,
+                    tz,
                 )?
             } else {
                 None
             };
 
-            // History (only for single med)
             let history = if single_med {
                 let mut days = Vec::new();
                 if is_weekly {
-                    // Show weekly history entries
                     let weekday = today.weekday().num_days_from_monday();
                     let current_week_start = today - chrono::Duration::days(weekday as i64);
                     let weeks = last_days.div_ceil(7);
@@ -373,7 +682,7 @@ pub fn adherence_status(
                         {
                             continue;
                         }
-                        let entries = db.query_by_date_range(ws, we)?;
+                        let entries = db.query_by_date_range_in_tz(ws, we, tz)?;
                         let taken = entries
                             .iter()
                             .filter(|m| m.metric_type == med.name && m.source == "med_take")
@@ -397,7 +706,7 @@ pub fn adherence_status(
                             continue;
                         }
                         let required = day_required(&med.frequency);
-                        let day_entries = db.query_by_date(day)?;
+                        let day_entries = db.query_by_date_in_tz(day, tz)?;
                         let taken = day_entries
                             .iter()
                             .filter(|m| m.metric_type == med.name && m.source == "med_take")
@@ -424,6 +733,11 @@ pub fn adherence_status(
             dose: med.dose.clone(),
             route: med.route.to_string(),
             frequency: med.frequency.to_string(),
+            schedule: med.schedule.clone(),
+            timing: med.timing.map(|t| t.to_string()),
+            stock: med.stock,
+            refill_at: med.refill_at,
+            low_stock: med.is_low_stock(),
             required_today,
             taken_today,
             adherent_today,
@@ -441,15 +755,15 @@ pub fn adherence_status(
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Check if a specific day is adherent for a given medication.
 fn check_day_adherent(
     db: &Database,
     med_name: &str,
     day: NaiveDate,
     frequency: &Frequency,
+    tz: &AppTz,
 ) -> Result<bool> {
     let required = frequency.required_per_day().unwrap_or(1);
-    let entries = db.query_by_date(day)?;
+    let entries = db.query_by_date_in_tz(day, tz)?;
     let taken = entries
         .iter()
         .filter(|m| m.metric_type == med_name && m.source == "med_take")
@@ -457,14 +771,14 @@ fn check_day_adherent(
     Ok(taken >= required)
 }
 
-/// Check if a given week is adherent for a weekly medication.
 fn check_week_adherent(
     db: &Database,
     med_name: &str,
     week_start: NaiveDate,
     week_end: NaiveDate,
+    tz: &AppTz,
 ) -> Result<bool> {
-    let entries = db.query_by_date_range(week_start, week_end)?;
+    let entries = db.query_by_date_range_in_tz(week_start, week_end, tz)?;
     let taken = entries
         .iter()
         .filter(|m| m.metric_type == med_name && m.source == "med_take")
@@ -472,14 +786,11 @@ fn check_week_adherent(
     Ok(taken >= 1)
 }
 
-/// Compute required doses for a day depending on frequency.
-/// For weekly meds, returns 1 per day (used in daily history display).
 fn day_required(frequency: &Frequency) -> u32 {
     frequency.required_per_day().unwrap_or(1)
 }
 
-/// Compute adherence percentage over a window.
-/// For weekly meds, iterates by week. For others, by day.
+#[allow(clippy::too_many_arguments)]
 fn compute_adherence_window(
     db: &Database,
     med_name: &str,
@@ -488,15 +799,15 @@ fn compute_adherence_window(
     window: u32,
     started_date: NaiveDate,
     stopped_date: Option<NaiveDate>,
+    tz: &AppTz,
 ) -> Result<Option<f64>> {
     let mut eligible = 0u32;
     let mut adherent_count = 0u32;
 
     if *frequency == Frequency::Weekly {
-        // Iterate by week for weekly meds
         let weekday = today.weekday().num_days_from_monday();
         let current_week_start = today - chrono::Duration::days(weekday as i64);
-        let weeks = window.div_ceil(7); // Convert day window to weeks
+        let weeks = window.div_ceil(7);
         for i in 0..weeks {
             let week_start = current_week_start - chrono::Duration::days(i as i64 * 7);
             let week_end = week_start + chrono::Duration::days(6);
@@ -509,7 +820,7 @@ fn compute_adherence_window(
                 continue;
             }
             eligible += 1;
-            if check_week_adherent(db, med_name, week_start, week_end)? {
+            if check_week_adherent(db, med_name, week_start, week_end, tz)? {
                 adherent_count += 1;
             }
         }
@@ -532,7 +843,7 @@ fn compute_adherence_window(
             continue;
         }
         eligible += 1;
-        if check_day_adherent(db, med_name, day, frequency)? {
+        if check_day_adherent(db, med_name, day, frequency, tz)? {
             adherent_count += 1;
         }
     }

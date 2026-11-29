@@ -4,6 +4,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
+use crate::core::tz::AppTz;
 use crate::db::Database;
 use crate::models::metric::Category;
 
@@ -61,19 +62,30 @@ pub struct TrendSummary {
     pub projected_30d: Option<f64>,
 }
 
-/// Compute trend data for a metric type.
+/// Compute trend data for a metric type (system local timezone).
 pub fn compute(
     db: &Database,
     metric_type: &str,
     period: TrendPeriod,
     last: Option<u32>,
 ) -> Result<TrendResult> {
-    // Fetch all entries in ascending order for bucketing
+    let tz = AppTz::system_local();
+    compute_in_tz(db, metric_type, period, last, &tz)
+}
+
+/// Compute trend data for a metric type, classifying timestamps in `tz`.
+///
+/// For `calories_in`, combines disjoint daily meal calories with any legacy
+/// `metrics.calories_in` entries (avoiding double-counting).
+pub fn compute_in_tz(
+    db: &Database,
+    metric_type: &str,
+    period: TrendPeriod,
+    last: Option<u32>,
+    tz: &AppTz,
+) -> Result<TrendResult> {
     let all_entries = db.query_by_type_asc(metric_type, None)?;
 
-    // Separate medication from non-medication entries to handle name collisions.
-    // If non-medication entries exist, use those (the metric predates the medication).
-    // If only medication entries exist, use those with sum aggregation.
     let has_non_med = all_entries
         .iter()
         .any(|e| e.category != Category::Medication);
@@ -92,6 +104,36 @@ pub fn compute(
 
     let limit = last.unwrap_or(12) as usize;
 
+    // Special disjoint union for `calories_in` when meals exist in DB.
+    if metric_type == "calories_in" {
+        let all_meals = db.query_all_meals()?;
+        let has_meal_kcal = all_meals.iter().any(|m| m.kcal.is_some());
+        if has_meal_kcal {
+            // Sum disjoint sources per local day: legacy metrics.calories_in + meals.kcal
+            let mut per_day: BTreeMap<NaiveDate, f64> = BTreeMap::new();
+            for e in &entries {
+                *per_day.entry(tz.date_of(e.timestamp)).or_insert(0.0) += e.value;
+            }
+            for m in &all_meals {
+                if let Some(k) = m.kcal {
+                    *per_day.entry(tz.date_of(m.timestamp)).or_insert(0.0) += k;
+                }
+            }
+            let mut buckets: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+            for (date, daily_total) in per_day {
+                let key = period_key(date, &period);
+                buckets.entry(key).or_default().push(daily_total);
+            }
+            return Ok(build_trend_result(
+                metric_type,
+                &period,
+                buckets,
+                false,
+                limit,
+            ));
+        }
+    }
+
     if entries.is_empty() {
         return Ok(TrendResult {
             metric_type: metric_type.to_string(),
@@ -106,15 +148,30 @@ pub fn compute(
         });
     }
 
-    // Group entries by period bucket
+    // Group entries by period bucket in `tz`
     let mut buckets: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     for entry in &entries {
-        let date = entry.timestamp.date_naive();
+        let date = tz.date_of(entry.timestamp);
         let key = period_key(date, &period);
         buckets.entry(key).or_default().push(entry.value);
     }
 
-    // Convert to PeriodData, sorted by label, limited
+    Ok(build_trend_result(
+        metric_type,
+        &period,
+        buckets,
+        is_medication,
+        limit,
+    ))
+}
+
+fn build_trend_result(
+    metric_type: &str,
+    period: &TrendPeriod,
+    buckets: BTreeMap<String, Vec<f64>>,
+    is_medication: bool,
+    limit: usize,
+) -> TrendResult {
     let mut data: Vec<PeriodData> = buckets
         .into_iter()
         .map(|(label, values)| {
@@ -137,21 +194,19 @@ pub fn compute(
         })
         .collect();
 
-    // Keep only last N periods
     if data.len() > limit {
         let start = data.len() - limit;
         data = data[start..].to_vec();
     }
 
-    // Compute trend (linear regression on period averages)
-    let trend = compute_trend(&data, &period);
+    let trend = compute_trend(&data, period);
 
-    Ok(TrendResult {
+    TrendResult {
         metric_type: metric_type.to_string(),
-        period: period_label(&period),
+        period: period_label(period),
         data,
         trend,
-    })
+    }
 }
 
 fn period_key(date: NaiveDate, period: &TrendPeriod) -> String {
@@ -192,7 +247,6 @@ fn compute_trend(data: &[PeriodData], period: &TrendPeriod) -> TrendSummary {
         };
     }
 
-    // Simple linear regression: y = slope * x + intercept
     let n = data.len() as f64;
     let xs: Vec<f64> = (0..data.len()).map(|i| i as f64).collect();
     let ys: Vec<f64> = data.iter().map(|d| d.avg).collect();
@@ -212,10 +266,8 @@ fn compute_trend(data: &[PeriodData], period: &TrendPeriod) -> TrendSummary {
         "stable"
     };
 
-    // Round to 1 decimal
     let rate = (slope * 10.0).round() / 10.0;
 
-    // Project 30 days out
     let periods_in_30d = match period {
         TrendPeriod::Daily => 30.0,
         TrendPeriod::Weekly => 30.0 / 7.0,
@@ -223,8 +275,6 @@ fn compute_trend(data: &[PeriodData], period: &TrendPeriod) -> TrendSummary {
     };
     let last_avg = ys.last().unwrap();
     let raw_projected = last_avg + slope * periods_in_30d;
-    // Clamp projection to a ±50% band around the latest value.
-    // For positive values, keep the non-negative floor to avoid impossible negatives.
     let (min_proj, max_proj) = if *last_avg >= 0.0 {
         ((last_avg * 0.5).max(0.0), last_avg * 1.5)
     } else {
@@ -240,17 +290,28 @@ fn compute_trend(data: &[PeriodData], period: &TrendPeriod) -> TrendSummary {
     }
 }
 
-/// Compute Pearson correlation between two metric types using daily averages.
+/// Compute Pearson correlation between two metric types (system local timezone).
 pub fn correlate(
     db: &Database,
     metric_a: &str,
     metric_b: &str,
     last_days: Option<u32>,
 ) -> Result<CorrelationResult> {
+    let tz = AppTz::system_local();
+    correlate_in_tz(db, metric_a, metric_b, last_days, &tz)
+}
+
+/// Compute Pearson correlation between two metric types using daily values in `tz`.
+pub fn correlate_in_tz(
+    db: &Database,
+    metric_a: &str,
+    metric_b: &str,
+    last_days: Option<u32>,
+    tz: &AppTz,
+) -> Result<CorrelationResult> {
     let all_a = db.query_by_type_asc(metric_a, None)?;
     let all_b = db.query_by_type_asc(metric_b, None)?;
 
-    // Filter out medication entries when non-medication entries exist (name collision)
     let has_non_med_a = all_a.iter().any(|e| e.category != Category::Medication);
     let has_non_med_b = all_b.iter().any(|e| e.category != Category::Medication);
     let entries_a: Vec<_> = if has_non_med_a {
@@ -270,7 +331,6 @@ pub fn correlate(
         all_b
     };
 
-    // Detect medication types: use sum instead of average for daily values
     let is_med_a = !has_non_med_a
         && entries_a
             .first()
@@ -280,14 +340,11 @@ pub fn correlate(
             .first()
             .is_some_and(|e| e.category == Category::Medication);
 
-    // Group by date, compute daily values (sum for medications, average otherwise)
-    let avg_a = daily_values(&entries_a, is_med_a);
-    let avg_b = daily_values(&entries_b, is_med_b);
+    let avg_a = daily_values(&entries_a, is_med_a, tz);
+    let avg_b = daily_values(&entries_b, is_med_b, tz);
 
-    // Find matching dates
     let mut pairs: Vec<(f64, f64)> = Vec::new();
-    let cutoff =
-        last_days.map(|d| chrono::Local::now().date_naive() - chrono::Duration::days(d as i64));
+    let cutoff = last_days.map(|d| tz.today() - chrono::Duration::days(d as i64));
 
     for (date, val_a) in &avg_a {
         if let Some(cutoff_date) = cutoff
@@ -311,7 +368,6 @@ pub fn correlate(
         });
     }
 
-    // Pearson correlation coefficient
     let sum_a: f64 = pairs.iter().map(|(a, _)| a).sum();
     let sum_b: f64 = pairs.iter().map(|(_, b)| b).sum();
     let sum_ab: f64 = pairs.iter().map(|(a, b)| a * b).sum();
@@ -351,10 +407,11 @@ pub fn correlate(
 fn daily_values(
     entries: &[crate::models::metric::Metric],
     use_sum: bool,
+    tz: &AppTz,
 ) -> BTreeMap<NaiveDate, f64> {
     let mut day_sums: BTreeMap<NaiveDate, (f64, u32)> = BTreeMap::new();
     for e in entries {
-        let date = e.timestamp.date_naive();
+        let date = tz.date_of(e.timestamp);
         let entry = day_sums.entry(date).or_insert((0.0, 0));
         entry.0 += e.value;
         entry.1 += 1;

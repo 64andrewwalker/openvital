@@ -304,12 +304,14 @@ fn test_goal_status_monthly_uses_latest_value() {
     )
     .unwrap();
 
-    let d1 = NaiveDate::from_ymd_opt(2026, 2, 1).unwrap();
-    let d2 = NaiveDate::from_ymd_opt(2026, 2, 10).unwrap();
+    let today = chrono::Local::now().date_naive();
+    let d1 = today.with_day(1).unwrap();
+    let d2 = today;
     db.insert_metric(&common::make_metric("weight", 80.0, d1))
         .unwrap();
-    db.insert_metric(&common::make_metric("weight", 76.0, d2))
-        .unwrap();
+    let mut m2 = common::make_metric("weight", 76.0, d2);
+    m2.timestamp += chrono::Duration::hours(1);
+    db.insert_metric(&m2).unwrap();
 
     let statuses = goal::goal_status(&db, None).unwrap();
     let s = &statuses[0];
@@ -332,7 +334,7 @@ fn test_goal_status_monthly_met() {
     )
     .unwrap();
 
-    let d = NaiveDate::from_ymd_opt(2026, 2, 15).unwrap();
+    let d = chrono::Local::now().date_naive();
     db.insert_metric(&common::make_metric("weight", 74.5, d))
         .unwrap();
 
@@ -422,7 +424,7 @@ fn test_goal_status_progress_string_below_at_target() {
     )
     .unwrap();
 
-    let d = NaiveDate::from_ymd_opt(2026, 2, 10).unwrap();
+    let d = chrono::Local::now().date_naive();
     db.insert_metric(&common::make_metric("weight", 75.0, d))
         .unwrap();
 

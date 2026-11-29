@@ -1,23 +1,33 @@
 use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
-use chrono::{Duration, Local};
+use chrono::{Duration, NaiveDate};
 use serde::Serialize;
 
 use crate::core::anomaly;
+use crate::core::meal::{self, MealSummary};
+use crate::core::med::DueMedication;
 use crate::core::status;
+use crate::core::tz::AppTz;
 use crate::db::Database;
 use crate::models::anomaly::{Anomaly, Threshold};
-use crate::models::config::Config;
+use crate::models::config::{Config, Profile};
+use crate::models::note::Note;
+
+const CONTEXT_RECENT_NOTES_LIMIT: usize = 10;
 
 #[derive(Debug, Serialize)]
 pub struct ContextResult {
     pub generated_at: String,
+    pub timezone: String,
     pub period: ContextPeriod,
+    pub profile: Profile,
     pub summary: String,
     pub metrics: HashMap<String, MetricContext>,
+    pub nutrition: MealSummary,
     pub goals: Vec<GoalContext>,
     pub medications: Option<MedicationContext>,
+    pub notes: Vec<Note>,
     pub streaks: status::Streaks,
     pub alerts: Vec<AlertItem>,
     pub anomalies: Vec<Anomaly>,
@@ -77,6 +87,7 @@ pub struct MedicationContext {
     pub adherence_today: f64,
     pub adherence_7d: Option<f64>,
     pub medications: Vec<MedBrief>,
+    pub due: Vec<DueMedication>,
     pub summary: String,
 }
 
@@ -86,6 +97,15 @@ pub struct MedBrief {
     pub adherent_today: Option<bool>,
     pub adherence_7d: Option<f64>,
     pub streak: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedule: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stock: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refill_at: Option<i64>,
+    pub low_stock: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -95,14 +115,25 @@ pub struct AlertItem {
     pub message: String,
 }
 
-/// Compute the full health context briefing.
+/// Compute the full health context briefing in the configured timezone.
 pub fn compute(
     db: &Database,
     config: &Config,
     days: u32,
     type_filter: Option<&[&str]>,
 ) -> Result<ContextResult> {
-    let today = Local::now().date_naive();
+    let tz = config.resolve_tz()?;
+    compute_for_date(db, config, days, type_filter, tz.today(), &tz)
+}
+
+pub fn compute_for_date(
+    db: &Database,
+    config: &Config,
+    days: u32,
+    type_filter: Option<&[&str]>,
+    today: NaiveDate,
+    tz: &AppTz,
+) -> Result<ContextResult> {
     let start_date = today - Duration::days(days as i64);
     let now = chrono::Utc::now();
 
@@ -121,20 +152,7 @@ pub fn compute(
     // 2. Build per-metric context
     let mut metrics = HashMap::new();
     for metric_type in &types {
-        // Widen query by ±1 day to capture entries near day boundaries
-        // (UTC storage vs local timezone), then filter in-memory.
-        let raw_entries = db.query_all(
-            Some(metric_type),
-            Some(start_date - Duration::days(1)),
-            Some(today + Duration::days(1)),
-        )?;
-        let entries: Vec<_> = raw_entries
-            .into_iter()
-            .filter(|e| {
-                let d = e.timestamp.with_timezone(&Local).date_naive();
-                d >= start_date && d <= today
-            })
-            .collect();
+        let entries = db.query_all_in_tz(Some(metric_type), Some(start_date), Some(today), tz)?;
         if entries.is_empty() {
             continue;
         }
@@ -160,15 +178,12 @@ pub fn compute(
             count,
         };
 
-        // Compute trend from windowed entries only (not via trend::compute
-        // which fetches all history and limits by period count, not date).
         let trend = if count >= 2 {
-            Some(compute_windowed_trend(&entries))
+            Some(compute_windowed_trend(&entries, tz))
         } else {
             None
         };
 
-        // Generate per-metric summary
         let summary = generate_metric_summary(metric_type, &latest, &trend, &stats);
 
         metrics.insert(
@@ -182,8 +197,11 @@ pub fn compute(
         );
     }
 
-    // 3. Goals
-    let goal_statuses = crate::core::goal::goal_status(db, None)?;
+    // 3. Today's structured nutrition & budget summary (disjoint from legacy calories_in)
+    let nutrition = meal::summarize_date_in_tz(db, config, today, tz)?;
+
+    // 4. Goals
+    let goal_statuses = crate::core::goal::goal_status_in_tz(db, None, tz)?;
     let goals: Vec<GoalContext> = goal_statuses
         .into_iter()
         .filter(|g| type_filter.is_none() || type_filter.unwrap().contains(&g.metric_type.as_str()))
@@ -213,8 +231,9 @@ pub fn compute(
         })
         .collect();
 
-    // 4. Medications
-    let medications = match crate::core::med::adherence_status(db, None, 7) {
+    // 5. Medications (+ due today + stock alerts)
+    let mut alerts = Vec::new();
+    let medications = match crate::core::med::adherence_status_in_tz(db, None, 7, tz) {
         Ok(med_statuses) if !med_statuses.is_empty() => {
             let active_count = med_statuses.len();
             let total_scheduled: usize = med_statuses
@@ -239,6 +258,20 @@ pub fn compute(
                 Some(adherence_values.iter().sum::<f64>() / adherence_values.len() as f64)
             };
 
+            for s in &med_statuses {
+                if s.low_stock
+                    && let (Some(stock), Some(refill_at)) = (s.stock, s.refill_at)
+                {
+                    alerts.push(AlertItem {
+                        alert_type: "med_refill".to_string(),
+                        message: format!(
+                            "Low stock for {}: {} remaining (refill threshold: {})",
+                            s.name, stock, refill_at
+                        ),
+                    });
+                }
+            }
+
             let meds: Vec<MedBrief> = med_statuses
                 .iter()
                 .map(|s| MedBrief {
@@ -246,8 +279,15 @@ pub fn compute(
                     adherent_today: s.adherent_today,
                     adherence_7d: s.adherence_7d,
                     streak: s.streak_days,
+                    schedule: s.schedule.clone(),
+                    timing: s.timing.clone(),
+                    stock: s.stock,
+                    refill_at: s.refill_at,
+                    low_stock: s.low_stock,
                 })
                 .collect();
+
+            let due = crate::core::med::due_medications_in_tz(db, today, tz)?;
 
             let summary = format!(
                 "{} active medication(s). {}/{} taken today.{}",
@@ -264,24 +304,28 @@ pub fn compute(
                 adherence_today,
                 adherence_7d,
                 medications: meds,
+                due,
                 summary,
             })
         }
         _ => None,
     };
 
-    // 5. Streaks
-    let streaks = status::compute_streaks(db, today)?;
+    // 6. Recent notes (last `days` days, capped at 10 most recent)
+    let notes = db.query_notes_in_tz(
+        Some(start_date),
+        Some(today),
+        None,
+        None,
+        Some(CONTEXT_RECENT_NOTES_LIMIT),
+        tz,
+    )?;
 
-    // 6. Alerts
-    let mut alerts = Vec::new();
-    // Widen by ±1 day for timezone safety, then filter in-memory
-    let today_entries_raw =
-        db.query_by_date_range(today - Duration::days(1), today + Duration::days(1))?;
-    let today_entries: Vec<_> = today_entries_raw
-        .into_iter()
-        .filter(|e| e.timestamp.with_timezone(&Local).date_naive() == today)
-        .collect();
+    // 7. Streaks
+    let streaks = status::compute_streaks_in_tz(db, today, tz)?;
+
+    // 8. Pain & consecutive pain alerts
+    let today_entries = db.query_by_date_in_tz(today, tz)?;
     let threshold = config.alerts.pain_threshold as f64;
     for entry in &today_entries {
         if (entry.metric_type == "pain" || entry.metric_type == "soreness")
@@ -297,7 +341,7 @@ pub fn compute(
         }
     }
 
-    let consecutive = status::check_consecutive_pain(db, today, &config.alerts)?;
+    let consecutive = status::check_consecutive_pain_in_tz(db, today, &config.alerts, tz)?;
     for alert in &consecutive {
         alerts.push(AlertItem {
             alert_type: "consecutive_pain".to_string(),
@@ -308,9 +352,9 @@ pub fn compute(
         });
     }
 
-    // 7. Anomalies (use days as baseline window, moderate threshold)
-    let anomaly_result = anomaly::detect(db, None, days.max(14), Threshold::Moderate)?;
-    // Filter anomalies to match type_filter if active
+    // 9. Anomalies
+    let anomaly_result =
+        anomaly::detect_for_date_in_tz(db, None, days.max(14), Threshold::Moderate, today, tz)?;
     let anomalies: Vec<Anomaly> = anomaly_result
         .anomalies
         .into_iter()
@@ -324,31 +368,42 @@ pub fn compute(
         });
     }
 
-    // 8. Generate top-level summary
-    let summary = generate_top_summary(&metrics, &goals, &medications, &streaks, &anomalies);
+    // 10. Top-level summary
+    let summary = generate_top_summary(
+        &metrics,
+        &nutrition,
+        &goals,
+        &medications,
+        &notes,
+        &streaks,
+        &anomalies,
+    );
 
     Ok(ContextResult {
         generated_at: now.to_rfc3339(),
+        timezone: tz.name(),
         period: ContextPeriod {
             start: start_date.to_string(),
             end: today.to_string(),
             days,
         },
+        profile: config.profile.clone(),
         summary,
         metrics,
+        nutrition,
         goals,
         medications,
+        notes,
         streaks,
         alerts,
         anomalies,
     })
 }
 
-/// Compute trend direction and rate from entries already filtered to the time window.
-fn compute_windowed_trend(entries: &[crate::models::metric::Metric]) -> TrendInfo {
-    let mut day_data: BTreeMap<chrono::NaiveDate, (f64, u32)> = BTreeMap::new();
+fn compute_windowed_trend(entries: &[crate::models::metric::Metric], tz: &AppTz) -> TrendInfo {
+    let mut day_data: BTreeMap<NaiveDate, (f64, u32)> = BTreeMap::new();
     for e in entries {
-        let date = e.timestamp.with_timezone(&Local).date_naive();
+        let date = tz.date_of(e.timestamp);
         let entry = day_data.entry(date).or_insert((0.0, 0));
         entry.0 += e.value;
         entry.1 += 1;
@@ -428,8 +483,10 @@ fn generate_metric_summary(
 
 fn generate_top_summary(
     metrics: &HashMap<String, MetricContext>,
+    nutrition: &MealSummary,
     goals: &[GoalContext],
     medications: &Option<MedicationContext>,
+    notes: &[Note],
     streaks: &status::Streaks,
     anomalies: &[Anomaly],
 ) -> String {
@@ -441,6 +498,18 @@ fn generate_top_summary(
         parts.push("No metrics tracked in this period.".to_string());
     }
 
+    if nutrition.meal_count > 0 || nutrition.effective_kcal > 0.0 {
+        let mut s = format!(
+            "Today: {} meal(s), {:.0} kcal, {:.0}g protein",
+            nutrition.meal_count, nutrition.effective_kcal, nutrition.totals.protein_g
+        );
+        if let Some(rem) = nutrition.remaining.calorie_remaining_kcal {
+            s.push_str(&format!(" ({:.0} kcal remaining)", rem));
+        }
+        s.push('.');
+        parts.push(s);
+    }
+
     if !goals.is_empty() {
         let met = goals.iter().filter(|g| g.is_met).count();
         parts.push(format!("{}/{} goal(s) met.", met, goals.len()));
@@ -448,6 +517,10 @@ fn generate_top_summary(
 
     if let Some(meds) = medications {
         parts.push(meds.summary.clone());
+    }
+
+    if !notes.is_empty() {
+        parts.push(format!("{} recent note(s).", notes.len()));
     }
 
     if streaks.logging_days > 0 {

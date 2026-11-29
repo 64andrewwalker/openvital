@@ -233,6 +233,50 @@ fn try_decimal(s: &str) -> Option<ParsedDose> {
 }
 
 // ---------------------------------------------------------------------------
+// MedTiming
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MedTiming {
+    WithFood,
+    BeforeMeal,
+    AfterMeal,
+    BeforeBed,
+    Any,
+}
+
+impl FromStr for MedTiming {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "with_food" => Ok(Self::WithFood),
+            "before_meal" => Ok(Self::BeforeMeal),
+            "after_meal" => Ok(Self::AfterMeal),
+            "before_bed" => Ok(Self::BeforeBed),
+            "any" => Ok(Self::Any),
+            other => Err(anyhow::anyhow!(
+                "unknown timing '{}': expected with_food, before_meal, after_meal, before_bed, or any",
+                other
+            )),
+        }
+    }
+}
+
+impl fmt::Display for MedTiming {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WithFood => write!(f, "with_food"),
+            Self::BeforeMeal => write!(f, "before_meal"),
+            Self::AfterMeal => write!(f, "after_meal"),
+            Self::BeforeBed => write!(f, "before_bed"),
+            Self::Any => write!(f, "any"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Medication
 // ---------------------------------------------------------------------------
 
@@ -248,6 +292,14 @@ pub struct Medication {
     pub dose_unit: Option<String>,
     pub route: Route,
     pub frequency: Frequency,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedule: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<MedTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refill_at: Option<i64>,
     pub active: bool,
     pub started_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -271,6 +323,10 @@ impl Medication {
             dose_unit: None,
             route: Route::Oral,
             frequency,
+            schedule: Vec::new(),
+            timing: None,
+            stock: None,
+            refill_at: None,
             active: true,
             started_at: now,
             stopped_at: None,
@@ -278,6 +334,11 @@ impl Medication {
             note: None,
             created_at: now,
         }
+    }
+
+    /// True if both `stock` and `refill_at` are set and `stock <= refill_at`.
+    pub fn is_low_stock(&self) -> bool {
+        matches!((self.stock, self.refill_at), (Some(s), Some(r)) if s <= r)
     }
 }
 

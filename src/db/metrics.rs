@@ -1,7 +1,9 @@
 use anyhow::Result;
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use rusqlite::params;
+use std::collections::BTreeSet;
 
+use crate::core::tz::AppTz;
 use crate::models::metric::{Category, Metric};
 
 use super::Database;
@@ -260,5 +262,289 @@ impl Database {
             types.push(row?);
         }
         Ok(types)
+    }
+
+    /// Query metrics on a specific local calendar date in `tz`, sorted ascending by timestamp.
+    pub fn query_by_date_in_tz(&self, date: NaiveDate, tz: &AppTz) -> Result<Vec<Metric>> {
+        self.query_by_date_range_in_tz(date, date, tz)
+    }
+
+    /// Query metrics within an inclusive local calendar date range `[from, to]` in `tz`,
+    /// sorted ascending by timestamp.
+    pub fn query_by_date_range_in_tz(
+        &self,
+        from: NaiveDate,
+        to: NaiveDate,
+        tz: &AppTz,
+    ) -> Result<Vec<Metric>> {
+        let start = format!("{}T00:00:00", from - Duration::days(1));
+        let end_excl = format!("{}T00:00:00", to + Duration::days(2));
+        let mut stmt = self.conn.prepare(
+            "SELECT id, timestamp, category, type, value, unit, note, tags, source
+             FROM metrics WHERE timestamp >= ?1 AND timestamp < ?2 ORDER BY timestamp ASC",
+        )?;
+        let rows = stmt.query_map(params![start, end_excl], |row| {
+            Ok(MetricRow {
+                id: row.get(0)?,
+                timestamp: row.get(1)?,
+                category: row.get(2)?,
+                metric_type: row.get(3)?,
+                value: row.get(4)?,
+                unit: row.get(5)?,
+                note: row.get(6)?,
+                tags: row.get(7)?,
+                source: row.get(8)?,
+            })
+        })?;
+
+        let mut metrics = Vec::new();
+        for row in rows {
+            let m = row_to_metric(row?)?;
+            let local_date = tz.date_of(m.timestamp);
+            if local_date >= from && local_date <= to {
+                metrics.push(m);
+            }
+        }
+        metrics.sort_by_key(|m| m.timestamp);
+        Ok(metrics)
+    }
+
+    /// Query all metrics (ascending), optionally filtered by type and inclusive local date range in `tz`.
+    pub fn query_all_in_tz(
+        &self,
+        metric_type: Option<&str>,
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
+        tz: &AppTz,
+    ) -> Result<Vec<Metric>> {
+        let from_str = from
+            .map(|d| format!("{}T00:00:00", d - Duration::days(1)))
+            .unwrap_or_default();
+        let to_str = to
+            .map(|d| format!("{}T00:00:00", d + Duration::days(2)))
+            .unwrap_or_else(|| "9999-12-31T23:59:59Z".to_string());
+
+        let mut metrics = Vec::new();
+        if let Some(t) = metric_type {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, timestamp, category, type, value, unit, note, tags, source
+                 FROM metrics WHERE type = ?1 AND timestamp >= ?2 AND timestamp < ?3
+                 ORDER BY timestamp ASC",
+            )?;
+            let rows = stmt.query_map(params![t, from_str, to_str], |row| {
+                Ok(MetricRow {
+                    id: row.get(0)?,
+                    timestamp: row.get(1)?,
+                    category: row.get(2)?,
+                    metric_type: row.get(3)?,
+                    value: row.get(4)?,
+                    unit: row.get(5)?,
+                    note: row.get(6)?,
+                    tags: row.get(7)?,
+                    source: row.get(8)?,
+                })
+            })?;
+            for row in rows {
+                let m = row_to_metric(row?)?;
+                let local_date = tz.date_of(m.timestamp);
+                if from.is_none_or(|f| local_date >= f) && to.is_none_or(|t| local_date <= t) {
+                    metrics.push(m);
+                }
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, timestamp, category, type, value, unit, note, tags, source
+                 FROM metrics WHERE timestamp >= ?1 AND timestamp < ?2
+                 ORDER BY timestamp ASC",
+            )?;
+            let rows = stmt.query_map(params![from_str, to_str], |row| {
+                Ok(MetricRow {
+                    id: row.get(0)?,
+                    timestamp: row.get(1)?,
+                    category: row.get(2)?,
+                    metric_type: row.get(3)?,
+                    value: row.get(4)?,
+                    unit: row.get(5)?,
+                    note: row.get(6)?,
+                    tags: row.get(7)?,
+                    source: row.get(8)?,
+                })
+            })?;
+            for row in rows {
+                let m = row_to_metric(row?)?;
+                let local_date = tz.date_of(m.timestamp);
+                if from.is_none_or(|f| local_date >= f) && to.is_none_or(|t| local_date <= t) {
+                    metrics.push(m);
+                }
+            }
+        }
+        metrics.sort_by_key(|m| m.timestamp);
+        Ok(metrics)
+    }
+
+    /// Get distinct local calendar dates (in `tz`) that have any metric entries within `[from, to]`,
+    /// ordered descending.
+    pub fn distinct_entry_dates_in_tz(
+        &self,
+        from: NaiveDate,
+        to: NaiveDate,
+        tz: &AppTz,
+    ) -> Result<Vec<NaiveDate>> {
+        let entries = self.query_by_date_range_in_tz(from, to, tz)?;
+        let set: BTreeSet<NaiveDate> = entries.iter().map(|m| tz.date_of(m.timestamp)).collect();
+        Ok(set.into_iter().rev().collect())
+    }
+
+    /// Fetch a single metric entry by ID.
+    pub fn get_metric_by_id(&self, id: &str) -> Result<Option<Metric>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, timestamp, category, type, value, unit, note, tags, source
+             FROM metrics WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![id], |row| {
+            Ok(MetricRow {
+                id: row.get(0)?,
+                timestamp: row.get(1)?,
+                category: row.get(2)?,
+                metric_type: row.get(3)?,
+                value: row.get(4)?,
+                unit: row.get(5)?,
+                note: row.get(6)?,
+                tags: row.get(7)?,
+                source: row.get(8)?,
+            })
+        })?;
+        match rows.next() {
+            Some(row) => Ok(Some(row_to_metric(row?)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Update an existing metric entry by ID.
+    pub fn update_metric(&self, m: &Metric) -> Result<bool> {
+        let tags_json = if m.tags.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&m.tags)?)
+        };
+        let count = self.conn.execute(
+            "UPDATE metrics
+             SET timestamp = ?1, value = ?2, note = ?3, tags = ?4
+             WHERE id = ?5",
+            params![m.timestamp.to_rfc3339(), m.value, m.note, tags_json, m.id],
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Delete a single metric entry by ID.
+    pub fn delete_metric(&self, id: &str) -> Result<bool> {
+        let count = self
+            .conn
+            .execute("DELETE FROM metrics WHERE id = ?1", params![id])?;
+        Ok(count > 0)
+    }
+
+    /// Find IDs of metrics whose local date (in `tz`) is strictly before `before`.
+    fn metric_ids_before(&self, before: NaiveDate, tz: &AppTz) -> Result<Vec<String>> {
+        let upper_bound = format!("{}T00:00:00", before + Duration::days(2));
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, timestamp FROM metrics WHERE timestamp < ?1")?;
+        let rows = stmt.query_map(params![upper_bound], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut ids = Vec::new();
+        for row in rows {
+            let (id, ts_str) = row?;
+            if let Ok(dt) = DateTime::parse_from_rfc3339(&ts_str)
+                && tz.date_of(dt.with_timezone(&Utc)) < before
+            {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Count metrics strictly before `before` (local calendar date in `tz`).
+    pub fn count_metrics_before(&self, before: NaiveDate, tz: &AppTz) -> Result<usize> {
+        Ok(self.metric_ids_before(before, tz)?.len())
+    }
+
+    /// Delete metrics strictly before `before` (local calendar date in `tz`).
+    pub fn delete_metrics_before(&self, before: NaiveDate, tz: &AppTz) -> Result<usize> {
+        let ids = self.metric_ids_before(before, tz)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let mut deleted = 0usize;
+        {
+            let mut stmt = tx.prepare("DELETE FROM metrics WHERE id = ?1")?;
+            for id in &ids {
+                deleted += stmt.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// Check whether an equivalent metric already exists (used for deduplicated imports).
+    pub fn metric_exists(
+        &self,
+        metric_type: &str,
+        timestamp: DateTime<Utc>,
+        value: f64,
+        source: &str,
+    ) -> Result<bool> {
+        let ts_rfc = timestamp.to_rfc3339();
+        let mut stmt = self.conn.prepare(
+            "SELECT 1 FROM metrics
+             WHERE type = ?1 AND timestamp = ?2 AND ABS(value - ?3) < 1e-6 AND source = ?4
+             LIMIT 1",
+        )?;
+        let exists = stmt.exists(params![metric_type, ts_rfc, value, source])?;
+        Ok(exists)
+    }
+
+    /// Insert a batch of metrics in a single transaction, skipping exact duplicates
+    /// (same type, timestamp, value, source). Returns (inserted, skipped).
+    pub fn insert_metrics_dedup(&self, metrics: &[Metric]) -> Result<(usize, usize)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut inserted = 0usize;
+        let mut skipped = 0usize;
+        {
+            let mut check_stmt = tx.prepare(
+                "SELECT 1 FROM metrics
+                 WHERE type = ?1 AND timestamp = ?2 AND ABS(value - ?3) < 1e-6 AND source = ?4
+                 LIMIT 1",
+            )?;
+            let mut insert_stmt = tx.prepare(
+                "INSERT INTO metrics (id, timestamp, category, type, value, unit, note, tags, source)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
+            for m in metrics {
+                let ts_rfc = m.timestamp.to_rfc3339();
+                if check_stmt.exists(params![&m.metric_type, &ts_rfc, m.value, &m.source])? {
+                    skipped += 1;
+                    continue;
+                }
+                let tags_json = if m.tags.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::to_string(&m.tags)?)
+                };
+                insert_stmt.execute(params![
+                    m.id,
+                    ts_rfc,
+                    m.category.to_string(),
+                    m.metric_type,
+                    m.value,
+                    m.unit,
+                    m.note,
+                    tags_json,
+                    m.source,
+                ])?;
+                inserted += 1;
+            }
+        }
+        tx.commit()?;
+        Ok((inserted, skipped))
     }
 }

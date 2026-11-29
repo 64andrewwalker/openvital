@@ -3,7 +3,12 @@ mod cmd;
 
 use anyhow::anyhow;
 use clap::Parser;
-use cli::{Cli, Commands, ConfigAction, GoalAction, MedAction};
+use cli::{
+    Cli, Commands, ConfigAction, GoalAction, LogAction, MealAction, MealPresetAction, MedAction,
+    NoteAction, ProfileAction,
+};
+use openvital::core::meal::{AddMealParams, AddPresetParams, EditMealParams};
+use openvital::core::med::EditMedicationParams;
 use std::process;
 
 fn main() {
@@ -12,35 +17,57 @@ fn main() {
     let result = match cli.command {
         Commands::Init { skip, units } => cmd::init::run(skip, units.as_deref()),
         Commands::Log {
+            action,
             r#type,
             value,
             note,
             tags,
             source,
             batch,
-        } => {
-            if let Some(batch_json) = batch {
-                cmd::log::run_batch(&batch_json, cli.human)
-            } else {
-                let t = r#type.as_deref().expect("type is required");
-                let v = value.as_deref().expect("value is required");
-                cmd::log::run(
-                    t,
-                    v,
-                    note.as_deref(),
-                    tags.as_deref(),
-                    source.as_deref(),
-                    cli.date,
-                    cli.human,
-                )
+        } => match action {
+            Some(LogAction::Delete { id }) => cmd::log::run_delete(&id, cli.human),
+            Some(LogAction::Edit {
+                id,
+                value,
+                note,
+                tags,
+            }) => cmd::log::run_edit(
+                &id,
+                value,
+                note.as_deref(),
+                tags.as_deref(),
+                cli.date.as_deref(),
+                cli.human,
+            ),
+            Some(LogAction::Purge { before, yes }) => cmd::log::run_purge(before, yes, cli.human),
+            None => {
+                if let Some(batch_json) = batch {
+                    cmd::log::run_batch(&batch_json, cli.human)
+                } else {
+                    match (r#type.as_deref(), value.as_deref()) {
+                        (Some(t), Some(v)) => cmd::log::run(
+                            t,
+                            v,
+                            note.as_deref(),
+                            tags.as_deref(),
+                            source.as_deref(),
+                            cli.date.as_deref(),
+                            cli.human,
+                        ),
+                        (None, _) => Err(anyhow!(
+                            "metric type and value are required (or use --batch, delete, edit, purge)"
+                        )),
+                        (Some(_), None) => Err(anyhow!("metric value is required")),
+                    }
+                }
             }
-        }
+        },
         Commands::Show {
             r#type,
             last,
             from: _,
             to: _,
-        } => cmd::show::run(r#type.as_deref(), last, cli.date, cli.human),
+        } => cmd::show::run(r#type.as_deref(), last, cli.date.as_deref(), cli.human),
         Commands::Trend {
             r#type,
             period,
@@ -85,6 +112,156 @@ fn main() {
             ConfigAction::Show => cmd::config::run_show(cli.human),
             ConfigAction::Set { key, value } => cmd::config::run_set(&key, &value),
         },
+        Commands::Profile { action } => match action {
+            ProfileAction::Show => cmd::profile::run_show(cli.human),
+            ProfileAction::Set(args) => cmd::profile::run_set(
+                cmd::profile::ProfileSetArgs {
+                    height_cm: args.height_cm,
+                    sex: args.sex,
+                    birth_year: args.birth_year,
+                    activity_level: args.activity_level,
+                    calorie_budget: args.calorie_budget,
+                    protein_target_g: args.protein_target_g,
+                    fat_limit_g: args.fat_limit_g,
+                    fruit_limit_g: args.fruit_limit_g,
+                    dietary_rules: args.dietary_rules,
+                    conditions: args.conditions,
+                    primary_exercise: args.primary_exercise,
+                },
+                cli.human,
+            ),
+        },
+        Commands::Meal { action } => match action {
+            MealAction::Add {
+                slot,
+                name,
+                kcal,
+                protein,
+                carbs,
+                fat,
+                veggies,
+                fiber,
+                fruit_g,
+                tags,
+                note,
+                source,
+                preset,
+                scale,
+            } => cmd::meal::run_add(
+                AddMealParams {
+                    slot: slot.as_deref(),
+                    name: name.as_deref(),
+                    kcal,
+                    protein_g: protein,
+                    carbs_g: carbs,
+                    fat_g: fat,
+                    veggies_g: veggies,
+                    fiber_g: fiber,
+                    fruit_g,
+                    tags: tags.as_deref(),
+                    note: note.as_deref(),
+                    date: cli.date.as_deref(),
+                    source: source.as_deref(),
+                    preset: preset.as_deref(),
+                    scale,
+                },
+                cli.human,
+            ),
+            MealAction::List { days } => cmd::meal::run_list(cli.date.as_deref(), days, cli.human),
+            MealAction::Summary => cmd::meal::run_summary(cli.date.as_deref(), cli.human),
+            MealAction::Edit {
+                id,
+                slot,
+                name,
+                kcal,
+                protein,
+                carbs,
+                fat,
+                veggies,
+                fiber,
+                fruit_g,
+                tags,
+                note,
+                source,
+            } => cmd::meal::run_edit(
+                &id,
+                EditMealParams {
+                    slot: slot.as_deref(),
+                    name: name.as_deref(),
+                    kcal,
+                    protein_g: protein,
+                    carbs_g: carbs,
+                    fat_g: fat,
+                    veggies_g: veggies,
+                    fiber_g: fiber,
+                    fruit_g,
+                    tags: tags.as_deref(),
+                    note: note.as_deref(),
+                    date: cli.date.as_deref(),
+                    source: source.as_deref(),
+                },
+                cli.human,
+            ),
+            MealAction::Delete { id } => cmd::meal::run_delete(&id, cli.human),
+            MealAction::Preset { action } => match action {
+                MealPresetAction::Add {
+                    name,
+                    slot,
+                    kcal,
+                    protein,
+                    carbs,
+                    fat,
+                    veggies,
+                    fiber,
+                    fruit_g,
+                    tags,
+                    note,
+                } => cmd::meal::run_preset_add(
+                    AddPresetParams {
+                        name: &name,
+                        slot: slot.as_deref(),
+                        kcal,
+                        protein_g: protein,
+                        carbs_g: carbs,
+                        fat_g: fat,
+                        veggies_g: veggies,
+                        fiber_g: fiber,
+                        fruit_g,
+                        tags: tags.as_deref(),
+                        note: note.as_deref(),
+                    },
+                    cli.human,
+                ),
+                MealPresetAction::List => cmd::meal::run_preset_list(cli.human),
+                MealPresetAction::Delete { name_or_id } => {
+                    cmd::meal::run_preset_delete(&name_or_id, cli.human)
+                }
+            },
+        },
+        Commands::Note { action } => match action {
+            NoteAction::Add {
+                text_pos,
+                text_flag,
+                category,
+                tags,
+            } => match text_flag.or(text_pos) {
+                Some(text) => cmd::note::run_add(
+                    &text,
+                    &category,
+                    tags.as_deref(),
+                    cli.date.as_deref(),
+                    cli.human,
+                ),
+                None => Err(anyhow!("note text is required (positional or --text)")),
+            },
+            NoteAction::List {
+                days,
+                limit,
+                category,
+                tag,
+            } => cmd::note::run_list(days, limit, category.as_deref(), tag.as_deref(), cli.human),
+            NoteAction::Delete { id } => cmd::note::run_delete(&id, cli.human),
+        },
         Commands::Report {
             period,
             month,
@@ -116,6 +293,10 @@ fn main() {
                 route,
                 note,
                 started,
+                schedule,
+                timing,
+                stock,
+                refill_at,
             } => cmd::med::run_add(
                 &name,
                 dose.as_deref(),
@@ -123,6 +304,34 @@ fn main() {
                 &route,
                 note.as_deref(),
                 started,
+                schedule.as_deref(),
+                timing.as_deref(),
+                stock,
+                refill_at,
+                cli.human,
+            ),
+            MedAction::Edit {
+                name,
+                dose,
+                freq,
+                route,
+                note,
+                schedule,
+                timing,
+                stock,
+                refill_at,
+            } => cmd::med::run_edit(
+                &name,
+                EditMedicationParams {
+                    dose: dose.as_deref(),
+                    freq: freq.as_deref(),
+                    route: route.as_deref(),
+                    note: note.as_deref(),
+                    schedule: schedule.as_deref(),
+                    timing: timing.as_deref(),
+                    stock,
+                    refill_at,
+                },
                 cli.human,
             ),
             MedAction::Take {
@@ -135,12 +344,13 @@ fn main() {
                 dose.as_deref(),
                 note.as_deref(),
                 tags.as_deref(),
-                cli.date,
+                cli.date.as_deref(),
                 cli.human,
             ),
+            MedAction::Due => cmd::med::run_due(cli.date.as_deref(), cli.human),
             MedAction::List { all } => cmd::med::run_list(all, cli.human),
             MedAction::Stop { name, reason } => {
-                cmd::med::run_stop(&name, reason.as_deref(), cli.date, cli.human)
+                cmd::med::run_stop(&name, reason.as_deref(), cli.date.as_deref(), cli.human)
             }
             MedAction::Remove { name, yes } => cmd::med::run_remove(&name, yes, cli.human),
             MedAction::Status { name, last } => {

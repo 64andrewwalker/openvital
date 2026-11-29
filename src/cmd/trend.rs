@@ -7,10 +7,11 @@ use openvital::output;
 
 pub fn run(metric_type: &str, period: Option<&str>, last: Option<u32>, human: bool) -> Result<()> {
     let config = Config::load()?;
+    let tz = config.resolve_tz()?;
     let resolved = config.resolve_alias(metric_type);
     let db = Database::open(&Config::db_path())?;
     let period: TrendPeriod = period.unwrap_or("weekly").parse()?;
-    let result = trend::compute(&db, &resolved, period, last)?;
+    let result = trend::compute_in_tz(&db, &resolved, period, last, &tz)?;
 
     if human {
         if result.data.is_empty() {
@@ -57,6 +58,7 @@ pub fn run(metric_type: &str, period: Option<&str>, last: Option<u32>, human: bo
 
 pub fn run_correlate(metrics: &str, last: Option<u32>, human: bool) -> Result<()> {
     let config = Config::load()?;
+    let tz = config.resolve_tz()?;
     let db = Database::open(&Config::db_path())?;
 
     let parts: Vec<&str> = metrics.split(',').collect();
@@ -66,7 +68,7 @@ pub fn run_correlate(metrics: &str, last: Option<u32>, human: bool) -> Result<()
     let a = config.resolve_alias(parts[0].trim());
     let b = config.resolve_alias(parts[1].trim());
 
-    let result = trend::correlate(&db, &a, &b, last)?;
+    let result = trend::correlate_in_tz(&db, &a, &b, last, &tz)?;
 
     if human {
         println!("Correlation: {} vs {}\n", result.metric_a, result.metric_b);

@@ -1,7 +1,8 @@
 use anyhow::Result;
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{Datelike, NaiveDate};
 
 use openvital::core::report;
+use openvital::core::tz::AppTz;
 use openvital::db::Database;
 use openvital::models::config::Config;
 use openvital::output;
@@ -14,10 +15,11 @@ pub fn run(
     human: bool,
 ) -> Result<()> {
     let config = Config::load()?;
+    let tz = config.resolve_tz()?;
     let db = Database::open(&Config::db_path())?;
 
-    let (from_date, to_date) = resolve_range(period, month, from, to)?;
-    let result = report::generate(&db, from_date, to_date)?;
+    let (from_date, to_date) = resolve_range(period, month, from, to, &tz)?;
+    let result = report::generate_in_tz(&db, from_date, to_date, &tz)?;
 
     if human {
         println!(
@@ -45,6 +47,17 @@ pub fn run(
                 );
             }
         }
+        if let Some(ref m) = result.meals {
+            println!(
+                "\n  Meals: {} across {} day(s) | avg {:.0} kcal/day | P {:.1}g C {:.1}g F {:.1}g",
+                m.meal_count,
+                m.days_with_meals,
+                m.avg_daily_kcal,
+                m.avg_daily_protein_g,
+                m.avg_daily_carbs_g,
+                m.avg_daily_fat_g
+            );
+        }
         println!();
     } else {
         let out = output::success("report", serde_json::to_value(&result)?);
@@ -58,12 +71,13 @@ fn resolve_range(
     month: Option<&str>,
     from: Option<NaiveDate>,
     to: Option<NaiveDate>,
+    tz: &AppTz,
 ) -> Result<(NaiveDate, NaiveDate)> {
     if let (Some(f), Some(t)) = (from, to) {
         return Ok((f, t));
     }
 
-    let today = Local::now().date_naive();
+    let today = tz.today();
 
     match period.unwrap_or("week") {
         "week" => {
@@ -72,7 +86,6 @@ fn resolve_range(
         }
         "month" => {
             if let Some(m) = month {
-                // Parse "2026-01" format
                 let parts: Vec<&str> = m.split('-').collect();
                 if parts.len() == 2 {
                     let year: i32 = parts[0].parse()?;

@@ -16,9 +16,9 @@ pub struct Cli {
     #[arg(long = "human", short = 'H', global = true)]
     pub human: bool,
 
-    /// Override date (YYYY-MM-DD)
+    /// Override date (YYYY-MM-DD or RFC3339 timestamp)
     #[arg(long, global = true)]
-    pub date: Option<NaiveDate>,
+    pub date: Option<String>,
 
     /// Minimal output (just confirmation or error)
     #[arg(long, short = 'q', global = true)]
@@ -41,14 +41,16 @@ pub enum Commands {
         units: Option<String>,
     },
 
-    /// Log a metric entry
+    /// Log, edit, delete, or purge metric entries
+    #[command(args_conflicts_with_subcommands = true)]
     Log {
+        #[command(subcommand)]
+        action: Option<LogAction>,
+
         /// Metric type (e.g. weight, cardio, pain) or alias
-        #[arg(required_unless_present = "batch")]
         r#type: Option<String>,
 
         /// Metric value
-        #[arg(required_unless_present = "batch")]
         value: Option<String>,
 
         /// Free-text note
@@ -105,7 +107,8 @@ pub enum Commands {
         correlate: Option<String>,
     },
 
-    /// Quick status overview
+    /// Quick daily status overview (alias: today)
+    #[command(visible_alias = "today")]
     Status,
 
     /// Manage goals
@@ -118,6 +121,24 @@ pub enum Commands {
     Config {
         #[command(subcommand)]
         action: ConfigAction,
+    },
+
+    /// Manage personal baseline profile and nutrition targets
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
+    },
+
+    /// Track structured meals, nutrition totals, and meal presets
+    Meal {
+        #[command(subcommand)]
+        action: MealAction,
+    },
+
+    /// Lightweight health & lifestyle notes
+    Note {
+        #[command(subcommand)]
+        action: NoteAction,
     },
 
     /// Generate a report for a time period
@@ -168,7 +189,7 @@ pub enum Commands {
 
     /// Import data from external sources
     Import {
-        /// Source format: csv, json
+        /// Source format: csv, json, apple-health
         #[arg(long)]
         source: String,
 
@@ -216,6 +237,38 @@ pub enum Commands {
 }
 
 #[derive(Subcommand)]
+pub enum LogAction {
+    /// Delete a single log entry by ID
+    Delete {
+        /// Entry ID to delete
+        id: String,
+    },
+    /// Partially edit an existing log entry by ID
+    Edit {
+        /// Entry ID to edit
+        id: String,
+        /// New metric value
+        #[arg(long)]
+        value: Option<f64>,
+        /// New note (pass empty string "" to clear)
+        #[arg(long)]
+        note: Option<String>,
+        /// New comma-separated tags (pass empty string "" to clear)
+        #[arg(long)]
+        tags: Option<String>,
+    },
+    /// Purge log entries strictly before a date (dry-run unless --yes is passed)
+    Purge {
+        /// Delete entries strictly before this date (YYYY-MM-DD)
+        #[arg(long)]
+        before: NaiveDate,
+        /// Confirm deletion (without --yes, performs a safe dry-run)
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum GoalAction {
     /// Set a goal for a metric type
     Set {
@@ -258,10 +311,236 @@ pub enum ConfigAction {
     Show,
     /// Set a config value
     Set {
-        /// Config key (e.g. height, birth_year, alias.w)
+        /// Config key (e.g. timezone, height, birth_year, alias.w)
         key: String,
         /// Config value
         value: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ProfileAction {
+    /// Show personal baseline profile and targets
+    Show,
+    /// Set one or more personal profile fields
+    Set(Box<ProfileSetCli>),
+}
+
+#[derive(clap::Args)]
+pub struct ProfileSetCli {
+    /// Height in cm
+    #[arg(long = "height-cm", alias = "height")]
+    pub height_cm: Option<f64>,
+    /// Biological sex (e.g. male, female, other)
+    #[arg(long)]
+    pub sex: Option<String>,
+    /// Birth year (e.g. 1995)
+    #[arg(long = "birth-year")]
+    pub birth_year: Option<u16>,
+    /// Activity level (e.g. sedentary, light, moderate, active, very_active)
+    #[arg(long = "activity-level")]
+    pub activity_level: Option<String>,
+    /// Daily calorie budget (kcal)
+    #[arg(long = "calorie-budget")]
+    pub calorie_budget: Option<f64>,
+    /// Daily protein target (grams)
+    #[arg(long = "protein-target-g", alias = "protein-target")]
+    pub protein_target_g: Option<f64>,
+    /// Daily fat limit (grams)
+    #[arg(long = "fat-limit-g", alias = "fat-limit")]
+    pub fat_limit_g: Option<f64>,
+    /// Daily fruit limit (grams)
+    #[arg(long = "fruit-limit-g", alias = "fruit-limit")]
+    pub fruit_limit_g: Option<f64>,
+    /// Comma-separated dietary rules
+    #[arg(long = "dietary-rules")]
+    pub dietary_rules: Option<String>,
+    /// Comma-separated medical conditions
+    #[arg(long)]
+    pub conditions: Option<String>,
+    /// Primary exercise type
+    #[arg(long = "primary-exercise")]
+    pub primary_exercise: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub enum MealAction {
+    /// Add a structured meal entry (or instantiate from a --preset)
+    Add {
+        /// Meal slot: breakfast, lunch, dinner, or snack
+        #[arg(long)]
+        slot: Option<String>,
+        /// Meal name/description
+        #[arg(long)]
+        name: Option<String>,
+        /// Calories (kcal)
+        #[arg(long)]
+        kcal: Option<f64>,
+        /// Protein (grams)
+        #[arg(long)]
+        protein: Option<f64>,
+        /// Carbohydrates (grams)
+        #[arg(long)]
+        carbs: Option<f64>,
+        /// Fat (grams)
+        #[arg(long)]
+        fat: Option<f64>,
+        /// Vegetables weight (grams)
+        #[arg(long)]
+        veggies: Option<f64>,
+        /// Dietary fiber (grams)
+        #[arg(long)]
+        fiber: Option<f64>,
+        /// Fruit weight (grams)
+        #[arg(long = "fruit-g")]
+        fruit_g: Option<f64>,
+        /// Comma-separated tags
+        #[arg(long)]
+        tags: Option<String>,
+        /// Free-text note
+        #[arg(long)]
+        note: Option<String>,
+        /// Data source (default: manual)
+        #[arg(long)]
+        source: Option<String>,
+        /// Saved preset name to start from
+        #[arg(long)]
+        preset: Option<String>,
+        /// Multiplier for preset nutrition values (e.g. 1.5)
+        #[arg(long)]
+        scale: Option<f64>,
+    },
+    /// List meals for a specific date or last N days
+    List {
+        /// Show meals from the last N days (inclusive of today)
+        #[arg(long)]
+        days: Option<u32>,
+    },
+    /// Show aggregated nutrition totals and remaining budget for a date
+    Summary,
+    /// Edit an existing meal by ID
+    Edit {
+        /// Meal ID to edit
+        id: String,
+        #[arg(long)]
+        slot: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        kcal: Option<f64>,
+        #[arg(long)]
+        protein: Option<f64>,
+        #[arg(long)]
+        carbs: Option<f64>,
+        #[arg(long)]
+        fat: Option<f64>,
+        #[arg(long)]
+        veggies: Option<f64>,
+        #[arg(long)]
+        fiber: Option<f64>,
+        #[arg(long = "fruit-g")]
+        fruit_g: Option<f64>,
+        #[arg(long)]
+        tags: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        source: Option<String>,
+    },
+    /// Delete a meal by ID
+    Delete {
+        /// Meal ID to delete
+        id: String,
+    },
+    /// Manage reusable meal presets
+    Preset {
+        #[command(subcommand)]
+        action: MealPresetAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum MealPresetAction {
+    /// Save a new meal preset
+    Add {
+        /// Unique preset name
+        #[arg(long)]
+        name: String,
+        /// Default meal slot: breakfast, lunch, dinner, or snack
+        #[arg(long)]
+        slot: Option<String>,
+        /// Calories (kcal)
+        #[arg(long)]
+        kcal: Option<f64>,
+        /// Protein (grams)
+        #[arg(long)]
+        protein: Option<f64>,
+        /// Carbohydrates (grams)
+        #[arg(long)]
+        carbs: Option<f64>,
+        /// Fat (grams)
+        #[arg(long)]
+        fat: Option<f64>,
+        /// Vegetables weight (grams)
+        #[arg(long)]
+        veggies: Option<f64>,
+        /// Dietary fiber (grams)
+        #[arg(long)]
+        fiber: Option<f64>,
+        /// Fruit weight (grams)
+        #[arg(long = "fruit-g")]
+        fruit_g: Option<f64>,
+        /// Comma-separated tags
+        #[arg(long)]
+        tags: Option<String>,
+        /// Default note
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// List saved meal presets
+    List,
+    /// Delete a saved meal preset by name or ID
+    Delete {
+        /// Preset name or ID
+        name_or_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum NoteAction {
+    /// Add a health or lifestyle note
+    Add {
+        /// Note text (positional)
+        text_pos: Option<String>,
+        /// Note text (named alternative)
+        #[arg(long = "text")]
+        text_flag: Option<String>,
+        /// Category: feeling, diet, med, shopping, or general
+        #[arg(long, default_value = "general")]
+        category: String,
+        /// Comma-separated tags
+        #[arg(long)]
+        tags: Option<String>,
+    },
+    /// List saved notes
+    List {
+        /// Show notes from the last N days
+        #[arg(long)]
+        days: Option<u32>,
+        /// Maximum number of notes to return
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Filter by category (feeling, diet, med, shopping, general)
+        #[arg(long)]
+        category: Option<String>,
+        /// Filter by tag
+        #[arg(long)]
+        tag: Option<String>,
+    },
+    /// Delete a note by ID
+    Delete {
+        /// Note ID to delete
+        id: String,
     },
 }
 
@@ -286,8 +565,45 @@ pub enum MedAction {
         /// Start date (default: today)
         #[arg(long)]
         started: Option<NaiveDate>,
+        /// Comma-separated schedule slots (e.g. morning,evening)
+        #[arg(long)]
+        schedule: Option<String>,
+        /// Timing relative to meals/sleep: with_food, before_meal, after_meal, before_bed, any
+        #[arg(long)]
+        timing: Option<String>,
+        /// Remaining pill/dose count
+        #[arg(long)]
+        stock: Option<i64>,
+        /// Low-stock refill alert threshold
+        #[arg(long = "refill-at")]
+        refill_at: Option<i64>,
     },
-    /// Record a dose taken
+    /// Edit an active medication's settings (schedule, timing, stock, dose, etc.)
+    Edit {
+        /// Medication name
+        name: String,
+        #[arg(long)]
+        dose: Option<String>,
+        #[arg(long)]
+        freq: Option<String>,
+        #[arg(long)]
+        route: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        /// Comma-separated schedule slots (e.g. morning,evening)
+        #[arg(long)]
+        schedule: Option<String>,
+        /// Timing: with_food, before_meal, after_meal, before_bed, any
+        #[arg(long)]
+        timing: Option<String>,
+        /// Remaining pill/dose count
+        #[arg(long)]
+        stock: Option<i64>,
+        /// Low-stock refill alert threshold
+        #[arg(long = "refill-at")]
+        refill_at: Option<i64>,
+    },
+    /// Record a dose taken (decrements stock if tracked)
     Take {
         /// Medication name
         name: String,
@@ -297,10 +613,12 @@ pub enum MedAction {
         /// Note for this intake
         #[arg(long)]
         note: Option<String>,
-        /// Comma-separated tags
+        /// Comma-separated tags (e.g. morning)
         #[arg(long)]
         tags: Option<String>,
     },
+    /// Show medications/doses still due today (or on --date)
+    Due,
     /// List medications (active by default)
     List {
         /// Include stopped medications

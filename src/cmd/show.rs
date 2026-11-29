@@ -1,5 +1,4 @@
 use anyhow::Result;
-use chrono::NaiveDate;
 use serde_json::json;
 
 use openvital::core::query::{self, ShowResult};
@@ -11,11 +10,16 @@ use openvital::output::human;
 pub fn run(
     metric_type: Option<&str>,
     last: Option<u32>,
-    date: Option<NaiveDate>,
+    date_str: Option<&str>,
     human_flag: bool,
 ) -> Result<()> {
     let config = Config::load()?;
+    let tz = config.resolve_tz()?;
     let db = Database::open(&Config::db_path())?;
+    let date = match date_str {
+        Some(s) => Some(tz.parse_date(s)?),
+        None => None,
+    };
     let result = query::show(&db, &config, metric_type, last, date)?;
 
     match result {
@@ -28,7 +32,10 @@ pub fn run(
                     println!("No entries found for '{}'", metric_type);
                 } else {
                     for m in &entries {
-                        println!("{}", human::format_metric_with_units(m, &config.units));
+                        println!(
+                            "{}",
+                            human::format_metric_with_units_tz(m, &config.units, &tz)
+                        );
                     }
                 }
             } else {
@@ -44,7 +51,10 @@ pub fn run(
                 } else {
                     println!("--- {} ---", date);
                     for m in &entries {
-                        println!("{}", human::format_metric_with_units(m, &config.units));
+                        println!(
+                            "{}",
+                            human::format_metric_with_units_tz(m, &config.units, &tz)
+                        );
                     }
                 }
                 if metric_type.is_none() {
