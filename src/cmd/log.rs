@@ -106,10 +106,15 @@ pub fn run(
     Ok(())
 }
 
-pub fn run_batch(batch_input: &str, human_flag: bool) -> Result<()> {
+pub fn run_batch(batch_input: &str, date_str: Option<&str>, human_flag: bool) -> Result<()> {
     let config = Config::load()?;
     let tz = config.resolve_tz()?;
     let db = Database::open(&Config::db_path())?;
+
+    let default_ts = match date_str {
+        Some(s) => Some(tz.parse_date_or_timestamp(s)?),
+        None => None,
+    };
 
     let batch_json = if batch_input.trim_start().starts_with('[') {
         batch_input.to_string()
@@ -117,7 +122,8 @@ pub fn run_batch(batch_input: &str, human_flag: bool) -> Result<()> {
         openvital::core::logging::parse_simple_batch(batch_input)?
     };
 
-    let metrics = openvital::core::logging::log_batch(&db, &config, &batch_json)?;
+    let metrics =
+        openvital::core::logging::log_batch_with_timestamp(&db, &config, &batch_json, default_ts)?;
 
     if human_flag {
         for m in &metrics {

@@ -258,6 +258,18 @@ pub fn log_blood_pressure_with_timestamp(
 
 /// Batch-log metrics from a JSON array string. Returns created Metrics.
 pub fn log_batch(db: &Database, config: &Config, batch_json: &str) -> Result<Vec<Metric>> {
+    log_batch_with_timestamp(db, config, batch_json, None)
+}
+
+/// Batch-log metrics from a JSON array string, applying `default_timestamp` to entries that
+/// do not specify their own `date`/`timestamp`.
+pub fn log_batch_with_timestamp(
+    db: &Database,
+    config: &Config,
+    batch_json: &str,
+    default_timestamp: Option<DateTime<Utc>>,
+) -> Result<Vec<Metric>> {
+    let tz = config.resolve_tz()?;
     let entries: Vec<serde_json::Value> = serde_json::from_str(batch_json)?;
     let mut results = Vec::new();
 
@@ -268,9 +280,20 @@ pub fn log_batch(db: &Database, config: &Config, batch_json: &str) -> Result<Vec
         let value = entry["value"]
             .as_f64()
             .ok_or_else(|| anyhow::anyhow!("missing 'value' in batch entry"))?;
+        if !value.is_finite() {
+            bail!("batch metric value must be a finite number");
+        }
         let resolved = config.resolve_alias(metric_type);
         let value = crate::core::units::from_input(value, &resolved, &config.units);
         let mut m = Metric::new(resolved, value);
+        if let Some(ts_str) = entry["timestamp"]
+            .as_str()
+            .or_else(|| entry["date"].as_str())
+        {
+            m.timestamp = tz.parse_date_or_timestamp(ts_str)?;
+        } else if let Some(ts) = default_timestamp {
+            m.timestamp = ts;
+        }
         if let Some(n) = entry["note"].as_str() {
             m.note = Some(n.to_string());
         }

@@ -7,6 +7,7 @@ use crate::core::tz::{
     AppTz, MAX_LOOKBACK_DAYS, checked_add_days_i64, checked_sub_days, validate_supported_date,
 };
 use crate::db::Database;
+use crate::db::meds::MedicationPatch;
 use crate::models::config::Config;
 use crate::models::med::{Frequency, MedTiming, Medication, Route, parse_dose};
 use crate::models::metric::{Category, Metric};
@@ -364,52 +365,134 @@ pub fn edit_medication(
     params: EditMedicationParams<'_>,
 ) -> Result<Medication> {
     let resolved = config.resolve_alias(name);
-    let mut med = db
-        .get_medication_by_name(&resolved)?
-        .ok_or_else(|| anyhow::anyhow!("Active medication '{}' not found.", resolved))?;
+    let mut patch = MedicationPatch::default();
 
     if let Some(d) = params.dose {
         let parsed = parse_dose(Some(d));
-        med.dose = if d.is_empty() {
+        patch.dose = Some(if d.is_empty() {
             None
         } else {
             Some(d.to_string())
-        };
-        med.dose_value = parsed.value;
-        med.dose_unit = Some(parsed.unit);
+        });
+        patch.dose_value = Some(parsed.value);
+        patch.dose_unit = Some(Some(parsed.unit));
     }
     if let Some(f) = params.freq {
-        med.frequency = f.parse()?;
+        patch.frequency = Some(f.parse()?);
     }
     if let Some(r) = params.route {
-        med.route = r.parse().unwrap_or(Route::Oral);
+        patch.route = Some(r.parse().unwrap_or(Route::Oral));
     }
     if let Some(n) = params.note {
-        med.note = if n.is_empty() {
+        patch.note = Some(if n.is_empty() {
             None
         } else {
             Some(n.to_string())
-        };
+        });
     }
     if let Some(s) = params.schedule {
-        med.schedule = parse_schedule(Some(s));
+        patch.schedule = Some(parse_schedule(Some(s)));
     }
     if let Some(t) = params.timing {
-        med.timing = if t.trim().is_empty() {
+        patch.timing = Some(if t.trim().is_empty() {
             None
         } else {
             Some(t.parse()?)
-        };
+        });
     }
     if let Some(st) = validate_non_neg_count("--stock", params.stock)? {
-        med.stock = Some(st);
+        patch.stock = Some(st);
     }
     if let Some(ra) = validate_non_neg_count("--refill-at", params.refill_at)? {
-        med.refill_at = Some(ra);
+        patch.refill_at = Some(ra);
     }
 
-    db.update_medication(&med)?;
-    Ok(med)
+    db.patch_active_medication_atomic(&resolved, &patch)?
+        .ok_or_else(|| anyhow::anyhow!("Active medication '{}' not found.", resolved))
+}
+
+/// Resolve which medication course a dose at `timestamp` should debit.
+///
+/// - When `timestamp_override` is `Some(ts)`, selects the course covering `ts` so backdated
+///   doses debit the course that was active at that time (failing cleanly if no course was active,
+///   except when there is a single never-stopped course created with an implicit default start time).
+/// - When `timestamp_override` is `None` (live take), prefers the active course and falls back
+///   to the most recent stopped course (with `(stopped)` warning).
+fn resolve_course_for_take(
+    all_courses: &[Medication],
+    name: &str,
+    timestamp: DateTime<Utc>,
+    timestamp_override: Option<DateTime<Utc>>,
+    tz: &AppTz,
+) -> Result<Medication> {
+    if all_courses.is_empty() {
+        bail!("Medication '{}' not found. Use `med add` first.", name);
+    }
+
+    if let Some(ts) = timestamp_override {
+        let dose_date = tz.date_of(ts);
+        let mut covering: Vec<&Medication> = all_courses
+            .iter()
+            .filter(|c| {
+                let start_date = tz.date_of(c.started_at);
+                if dose_date < start_date {
+                    return false;
+                }
+                if let Some(stop_ts) = c.stopped_at {
+                    let stop_date = tz.date_of(stop_ts);
+                    if dose_date > stop_date {
+                        return false;
+                    }
+                    if dose_date == stop_date && ts > stop_ts {
+                        return false;
+                    }
+                }
+                // Exclude courses whose predecessor stopped after `ts`.
+                for other in all_courses {
+                    if other.id != c.id
+                        && other.created_at <= c.created_at
+                        && let Some(prev_stop) = other.stopped_at
+                        && ts <= prev_stop
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        if !covering.is_empty() {
+            // Prefer the most recently started/created covering course.
+            covering.sort_by_key(|c| (c.started_at, c.created_at));
+            return Ok((*covering.last().unwrap()).clone());
+        }
+
+        // Back-compat fallback ONLY for a single active course with implicit default start time
+        // (i.e. never stopped and `--started` was not explicitly specified).
+        if all_courses.len() == 1
+            && all_courses[0].active
+            && all_courses[0].started_at == all_courses[0].created_at
+        {
+            return Ok(all_courses[0].clone());
+        }
+
+        bail!(
+            "No medication course for '{}' was active at {}.",
+            name,
+            tz.date_of(ts)
+        );
+    }
+
+    // Live take: prefer active course, else most recently created stopped course.
+    if let Some(active) = all_courses.iter().find(|c| c.active) {
+        return Ok(active.clone());
+    }
+    let latest_stopped = all_courses
+        .iter()
+        .max_by_key(|c| c.created_at)
+        .expect("non-empty courses");
+    let _ = timestamp;
+    Ok(latest_stopped.clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -445,16 +528,13 @@ pub fn take_medication_with_timestamp(
     tags: Option<&str>,
     timestamp_override: Option<DateTime<Utc>>,
 ) -> Result<(Metric, Medication)> {
+    let tz = config.resolve_tz()?;
     let resolved = config.resolve_alias(name);
+    let timestamp = timestamp_override.unwrap_or_else(Utc::now);
 
-    // Look up medication: active first, then any
-    let mut medication = match db.get_medication_by_name(&resolved)? {
-        Some(m) => m,
-        None => match db.get_medication_by_name_any(&resolved)? {
-            Some(m) => m,
-            None => bail!("Medication '{}' not found. Use `med add` first.", resolved),
-        },
-    };
+    let all_courses = db.list_medications_by_name(&resolved)?;
+    let mut medication =
+        resolve_course_for_take(&all_courses, &resolved, timestamp, timestamp_override, &tz)?;
 
     let is_stopped = !medication.active;
 
@@ -475,8 +555,6 @@ pub fn take_medication_with_timestamp(
         (None, false, Some(n)) => Some(n.to_string()),
         (None, false, None) => None,
     };
-
-    let timestamp = timestamp_override.unwrap_or_else(Utc::now);
 
     // Build tags
     let parsed_tags: Vec<String> = tags

@@ -139,7 +139,14 @@ pub fn run(conn: &Connection) -> Result<()> {
             tags      TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_notes_ts ON notes(timestamp);
-        CREATE INDEX IF NOT EXISTS idx_notes_cat_ts ON notes(category, timestamp);",
+        CREATE INDEX IF NOT EXISTS idx_notes_cat_ts ON notes(category, timestamp);
+
+        CREATE TABLE IF NOT EXISTS med_dose_debits (
+            metric_id     TEXT PRIMARY KEY,
+            medication_id TEXT NOT NULL,
+            stock_debited INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_med_dose_debits_med ON med_dose_debits(medication_id);",
     )?;
 
     if current_ver < SCHEMA_VERSION {

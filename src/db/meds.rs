@@ -1,12 +1,29 @@
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, ToSql, params};
 use std::str::FromStr;
 
 use crate::models::med::{Frequency, MedTiming, Medication, Route};
 use crate::models::metric::Metric;
 
 use super::Database;
+
+/// Partial column-level update for an active medication.
+/// Only `Some(...)` fields are written in SQL so concurrent updates to other columns
+/// (such as `stock` decrements from `med take`) are never overwritten by stale reads.
+#[derive(Default)]
+pub struct MedicationPatch {
+    pub dose: Option<Option<String>>,
+    pub dose_value: Option<Option<f64>>,
+    pub dose_unit: Option<Option<String>>,
+    pub route: Option<Route>,
+    pub frequency: Option<Frequency>,
+    pub schedule: Option<Vec<String>>,
+    pub timing: Option<Option<MedTiming>>,
+    pub stock: Option<i64>,
+    pub refill_at: Option<i64>,
+    pub note: Option<Option<String>>,
+}
 
 struct MedicationRow {
     id: String,
@@ -158,6 +175,93 @@ impl Database {
         Ok(count > 0)
     }
 
+    /// Atomically patch only the explicitly specified columns of an active medication inside a
+    /// `BEGIN IMMEDIATE` transaction, never overwriting concurrent `stock` changes when `patch.stock` is `None`.
+    pub fn patch_active_medication_atomic(
+        &self,
+        name: &str,
+        patch: &MedicationPatch,
+    ) -> Result<Option<Medication>> {
+        self.with_immediate_tx(|conn| {
+            let select_sql =
+                format!("SELECT {SELECT_COLS} FROM medications WHERE name = ?1 AND active = 1");
+            let existing = {
+                let mut stmt = conn.prepare(&select_sql)?;
+                let mut rows = stmt.query_map(params![name], |row| map_row!(row))?;
+                match rows.next() {
+                    Some(r) => Some(row_to_medication(r?)?),
+                    None => None,
+                }
+            };
+            let Some(med) = existing else {
+                return Ok(None);
+            };
+
+            let mut sets: Vec<String> = Vec::new();
+            let mut values: Vec<Box<dyn ToSql>> = Vec::new();
+            let mut push_col = |col: &str, val: Box<dyn ToSql>| {
+                values.push(val);
+                sets.push(format!("{col} = ?{}", values.len()));
+            };
+
+            if let Some(ref d) = patch.dose {
+                push_col("dose", Box::new(d.clone()));
+            }
+            if let Some(dv) = patch.dose_value {
+                push_col("dose_value", Box::new(dv));
+            }
+            if let Some(ref du) = patch.dose_unit {
+                push_col("dose_unit", Box::new(du.clone()));
+            }
+            if let Some(ref r) = patch.route {
+                push_col("route", Box::new(r.to_string()));
+            }
+            if let Some(ref f) = patch.frequency {
+                push_col("frequency", Box::new(f.to_string()));
+            }
+            if let Some(ref sched) = patch.schedule {
+                let sched_json = if sched.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::to_string(sched)?)
+                };
+                push_col("schedule", Box::new(sched_json));
+            }
+            if let Some(t) = patch.timing {
+                push_col("timing", Box::new(t.map(|v| v.to_string())));
+            }
+            if let Some(st) = patch.stock {
+                push_col("stock", Box::new(st));
+            }
+            if let Some(ra) = patch.refill_at {
+                push_col("refill_at", Box::new(ra));
+            }
+            if let Some(ref n) = patch.note {
+                push_col("note", Box::new(n.clone()));
+            }
+
+            if !sets.is_empty() {
+                values.push(Box::new(med.id.clone()));
+                let id_idx = values.len();
+                let update_sql = format!(
+                    "UPDATE medications SET {} WHERE id = ?{}",
+                    sets.join(", "),
+                    id_idx
+                );
+                let param_refs: Vec<&dyn ToSql> = values.iter().map(|v| v.as_ref()).collect();
+                conn.execute(&update_sql, param_refs.as_slice())?;
+            }
+
+            let fetch_sql = format!("SELECT {SELECT_COLS} FROM medications WHERE id = ?1");
+            let mut stmt = conn.prepare(&fetch_sql)?;
+            let mut rows = stmt.query_map(params![&med.id], |row| map_row!(row))?;
+            match rows.next() {
+                Some(r) => Ok(Some(row_to_medication(r?)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
     pub fn update_medication_stock(&self, id: &str, new_stock: i64) -> Result<bool> {
         let count = self.conn.execute(
             "UPDATE medications SET stock = ?1 WHERE id = ?2",
@@ -166,7 +270,8 @@ impl Database {
         Ok(count > 0)
     }
 
-    /// Atomically insert a medication dose metric and decrement medication stock (clamped at 0)
+    /// Atomically insert a medication dose metric, decrement medication stock (clamped at 0),
+    /// and record the exact `(metric_id, medication_id, stock_debited)` in `med_dose_debits`
     /// inside a single `BEGIN IMMEDIATE` transaction, returning the committed stock.
     pub fn record_med_take_atomic(&self, metric: &Metric, med_id: &str) -> Result<Option<i64>> {
         let tags_json = if metric.tags.is_empty() {
@@ -178,6 +283,33 @@ impl Database {
         let cat_str = metric.category.to_string();
 
         self.with_immediate_tx(|conn| {
+            let current_stock: Option<Option<i64>> = conn
+                .query_row(
+                    "SELECT stock FROM medications WHERE id = ?1",
+                    params![med_id],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?;
+
+            let Some(stock_opt) = current_stock else {
+                bail!(
+                    "medication '{}' no longer exists; dose insert rolled back",
+                    med_id
+                );
+            };
+
+            let (stock_debited, committed_stock) = match stock_opt {
+                Some(s) if s > 0 => {
+                    let new_stock: i64 = conn.query_row(
+                        "UPDATE medications SET stock = stock - 1 WHERE id = ?1 RETURNING stock",
+                        params![med_id],
+                        |row| row.get(0),
+                    )?;
+                    (1i64, Some(new_stock))
+                }
+                other => (0i64, other),
+            };
+
             conn.execute(
                 "INSERT INTO metrics (id, timestamp, category, type, value, unit, note, tags, source)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -194,28 +326,13 @@ impl Database {
                 ],
             )?;
 
-            let committed_stock: Option<Option<i64>> = conn
-                .query_row(
-                    "UPDATE medications
-                     SET stock = CASE
-                         WHEN stock IS NULL THEN NULL
-                         WHEN stock > 0 THEN stock - 1
-                         ELSE 0
-                     END
-                     WHERE id = ?1
-                     RETURNING stock",
-                    params![med_id],
-                    |row| row.get::<_, Option<i64>>(0),
-                )
-                .optional()?;
+            conn.execute(
+                "INSERT INTO med_dose_debits (metric_id, medication_id, stock_debited)
+                 VALUES (?1, ?2, ?3)",
+                params![metric.id, med_id, stock_debited],
+            )?;
 
-            match committed_stock {
-                Some(stock) => Ok(stock),
-                None => bail!(
-                    "medication '{}' no longer exists; dose insert rolled back",
-                    med_id
-                ),
-            }
+            Ok(committed_stock)
         })
     }
 

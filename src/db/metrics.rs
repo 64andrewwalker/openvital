@@ -14,14 +14,6 @@ pub struct DeletedMetricReconcile {
     pub restored_stock: Option<(String, i64)>,
 }
 
-struct MedCourseCandidate {
-    id: String,
-    name: String,
-    started_at: String,
-    stopped_at: Option<String>,
-    stock: Option<i64>,
-}
-
 struct MetricRow {
     id: String,
     timestamp: String,
@@ -452,8 +444,12 @@ impl Database {
         Ok(count > 0)
     }
 
-    /// Atomically delete a metric by ID and, when it is a medication dose (`category = 'medication'`),
-    /// reconcile stock (+1) on the matching stock-tracked medication inside the same transaction.
+    /// Atomically delete a metric by ID and, if a recorded medication stock debit exists in
+    /// `med_dose_debits` with `stock_debited > 0`, restore that exact amount to the exact
+    /// `medication_id` inside the same transaction.
+    ///
+    /// - Doses taken at `stock = 0` record `stock_debited = 0`, so deleting them never fabricates stock.
+    /// - Legacy dose rows without a `med_dose_debits` record perform a conservative no-op on stock.
     pub fn delete_metric_reconcile_stock(
         &self,
         id: &str,
@@ -485,59 +481,35 @@ impl Database {
             };
             let metric = row_to_metric(row)?;
 
+            let debit: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT medication_id, stock_debited FROM med_dose_debits WHERE metric_id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+
             conn.execute("DELETE FROM metrics WHERE id = ?1", params![id])?;
+            conn.execute(
+                "DELETE FROM med_dose_debits WHERE metric_id = ?1",
+                params![id],
+            )?;
 
             let mut restored_stock = None;
-            if metric.category == Category::Medication {
-                let mut stmt = conn.prepare(
-                    "SELECT id, name, started_at, stopped_at, stock
-                     FROM medications
-                     WHERE name = ?1
-                     ORDER BY active DESC, created_at DESC",
-                )?;
-                let candidates: Vec<MedCourseCandidate> = stmt
-                    .query_map(params![&metric.metric_type], |r| {
-                        Ok(MedCourseCandidate {
-                            id: r.get(0)?,
-                            name: r.get(1)?,
-                            started_at: r.get(2)?,
-                            stopped_at: r.get(3)?,
-                            stock: r.get(4)?,
-                        })
-                    })?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-
-                // Prefer the course whose lifetime covers the dose timestamp; fall back to latest/active.
-                let matched = candidates
-                    .iter()
-                    .find(|c| {
-                        let start_ok = DateTime::parse_from_rfc3339(&c.started_at)
-                            .map(|dt| metric.timestamp >= dt.with_timezone(&Utc))
-                            .unwrap_or(true);
-                        let stop_ok = match &c.stopped_at {
-                            Some(s) => DateTime::parse_from_rfc3339(s)
-                                .map(|dt| metric.timestamp <= dt.with_timezone(&Utc))
-                                .unwrap_or(true),
-                            None => true,
-                        };
-                        start_ok && stop_ok
-                    })
-                    .or_else(|| candidates.first());
-
-                if let Some(c) = matched
-                    && c.stock.is_some()
-                {
-                    let new_stock: Option<i64> = conn
-                        .query_row(
-                            "UPDATE medications SET stock = stock + 1 WHERE id = ?1 AND stock IS NOT NULL RETURNING stock",
-                            params![&c.id],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    if let Some(stock) = new_stock {
-                        restored_stock = Some((c.name.clone(), stock));
-                    }
-                }
+            if let Some((med_id, stock_debited)) = debit
+                && stock_debited > 0
+            {
+                let updated: Option<(String, i64)> = conn
+                    .query_row(
+                        "UPDATE medications
+                         SET stock = stock + ?1
+                         WHERE id = ?2 AND stock IS NOT NULL
+                         RETURNING name, stock",
+                        params![stock_debited, &med_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                restored_stock = updated;
             }
 
             Ok(Some(DeletedMetricReconcile {
@@ -677,6 +649,17 @@ impl Database {
                        AND COALESCE(note, '') = COALESCE(?5, '')
                      LIMIT 1",
                 )?;
+                let mut check_legacy_null_note = conn.prepare(
+                    "SELECT id FROM metrics
+                     WHERE type = ?1
+                       AND timestamp = ?2
+                       AND ABS(value - ?3) < 1e-6
+                       AND source = ?4
+                       AND (note IS NULL OR note = '')
+                     LIMIT 1",
+                )?;
+                let mut backfill_note =
+                    conn.prepare("UPDATE metrics SET note = ?1 WHERE id = ?2")?;
                 let mut insert_stmt = conn.prepare(
                     "INSERT INTO metrics (id, timestamp, category, type, value, unit, note, tags, source)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -691,6 +674,19 @@ impl Database {
                         &m.source,
                         &m.note,
                     ])? {
+                        skipped += 1;
+                        continue;
+                    }
+                    // Legacy pre-provenance rows (note IS NULL) match the same sample and get backfilled.
+                    if let Some(ref note_val) = m.note
+                        && let Some(legacy_id) = check_legacy_null_note
+                            .query_row(
+                                params![&m.metric_type, &ts_rfc, m.value, &m.source],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()?
+                    {
+                        backfill_note.execute(params![note_val, legacy_id])?;
                         skipped += 1;
                         continue;
                     }

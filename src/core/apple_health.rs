@@ -155,11 +155,12 @@ pub fn import_xml_reader<R: BufRead>(
         );
     }
 
-    // Aggregate daily steps with multi-source overlap suppression (Watch > Phone/other).
+    // Aggregate daily steps with multi-source partial-overlap prorating (Watch > Phone/other).
+    // Include explicit 0-step dates that appeared in the export so refreshed exports replace stale totals.
     let mut daily_snapshots: Vec<(NaiveDate, Metric)> = Vec::new();
     for (date, intervals) in step_intervals_by_day {
         let total_steps = aggregate_step_intervals(intervals);
-        if total_steps > 0.0 && total_steps.is_finite() {
+        if total_steps >= 0.0 && total_steps.is_finite() {
             let mut m = Metric::new("steps".to_string(), total_steps.round());
             m.timestamp = tz.local_date_to_utc_noon(date);
             m.source = APPLE_HEALTH_SOURCE.to_string();
@@ -209,8 +210,10 @@ fn source_priority(source_name: &str) -> u8 {
     }
 }
 
-/// Sum step intervals on a single day, suppressing lower-priority intervals from different
-/// sources that overlap in time with a higher-priority source (e.g. Apple Watch vs iPhone).
+/// Sum step intervals on a single day, prorating lower-priority intervals from different sources
+/// by their non-overlapping duration ratio `(total_secs - overlap_secs) / total_secs` when
+/// partially covered by a higher-priority source (e.g. Apple Watch vs iPhone), and dropping them
+/// completely only when 100% covered.
 fn aggregate_step_intervals(mut intervals: Vec<StepInterval>) -> f64 {
     intervals.sort_by(|a, b| {
         source_priority(&b.source_name)
@@ -223,14 +226,60 @@ fn aggregate_step_intervals(mut intervals: Vec<StepInterval>) -> f64 {
     let mut total = 0.0;
 
     for iv in intervals {
-        let overlapped_by_other_source = accepted.iter().any(|existing| {
-            existing.source_name != iv.source_name
-                && existing.start < iv.end
-                && iv.start < existing.end
-        });
-        if !overlapped_by_other_source {
+        let overlapping: Vec<(DateTime<Utc>, DateTime<Utc>)> = accepted
+            .iter()
+            .filter(|existing| {
+                existing.source_name != iv.source_name
+                    && existing.start < iv.end
+                    && iv.start < existing.end
+            })
+            .map(|existing| (existing.start.max(iv.start), existing.end.min(iv.end)))
+            .collect();
+
+        if overlapping.is_empty() {
             total += iv.steps;
             accepted.push(iv);
+            continue;
+        }
+
+        let total_ms = (iv.end - iv.start).num_milliseconds();
+        if total_ms <= 0 {
+            continue;
+        }
+
+        let merged_overlap = merge_intervals(overlapping);
+        let overlap_ms: i64 = merged_overlap
+            .iter()
+            .map(|(s, e)| (*e - *s).num_milliseconds().max(0))
+            .sum();
+        let non_overlap_ratio =
+            ((total_ms - overlap_ms).max(0) as f64 / total_ms as f64).clamp(0.0, 1.0);
+
+        if non_overlap_ratio > 0.0 {
+            let prorated = iv.steps * non_overlap_ratio;
+            total += prorated;
+            // Record the remaining uncovered sub-intervals so even lower-priority sources
+            // cannot double-count them.
+            let mut cursor = iv.start;
+            for (os, oe) in merged_overlap {
+                if os > cursor {
+                    accepted.push(StepInterval {
+                        start: cursor,
+                        end: os,
+                        steps: 0.0,
+                        source_name: iv.source_name.clone(),
+                    });
+                }
+                cursor = cursor.max(oe);
+            }
+            if cursor < iv.end {
+                accepted.push(StepInterval {
+                    start: cursor,
+                    end: iv.end,
+                    steps: 0.0,
+                    source_name: iv.source_name.clone(),
+                });
+            }
         }
     }
     total

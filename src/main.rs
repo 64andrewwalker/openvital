@@ -63,7 +63,7 @@ fn main() {
             Some(LogAction::Purge { before, yes }) => cmd::log::run_purge(before, yes, cli.human),
             None => {
                 if let Some(batch_json) = batch {
-                    cmd::log::run_batch(&batch_json, cli.human)
+                    cmd::log::run_batch(&batch_json, cli.date.as_deref(), cli.human)
                 } else {
                     match (r#type.as_deref(), value.as_deref()) {
                         (Some(t), Some(v)) => cmd::log::run(

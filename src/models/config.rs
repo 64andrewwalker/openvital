@@ -234,9 +234,12 @@ fn ensure_parent_dir(path: &Path) -> anyhow::Result<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    std::fs::create_dir_all(&parent)?;
+    let existed = parent.exists();
+    if !existed {
+        std::fs::create_dir_all(&parent)?;
+    }
     #[cfg(unix)]
-    if parent != Path::new(".") {
+    if !existed && parent == Config::data_dir() {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700));
     }

@@ -16,6 +16,8 @@ use crate::models::note::{Note, NoteCategory};
 
 const CONTEXT_RECENT_NOTES_LIMIT: usize = 10;
 const CONTEXT_NOTE_MAX_CHARS: usize = 280;
+const CONTEXT_NOTE_MAX_TAGS: usize = 8;
+const CONTEXT_NOTE_MAX_TAG_CHARS: usize = 64;
 const CONTEXT_NOTES_MAX_BYTES: usize = 3072;
 
 #[derive(Debug, Clone, Serialize)]
@@ -456,30 +458,91 @@ fn truncate_excerpt(text: &str, max_chars: usize, max_bytes: usize) -> (String, 
 }
 
 fn apply_notes_budget(raw_notes: Vec<Note>) -> (Vec<ContextNote>, bool) {
-    let mut out = Vec::with_capacity(raw_notes.len());
-    let mut used_bytes = 0usize;
+    let mut out: Vec<ContextNote> = Vec::with_capacity(raw_notes.len());
+    // Reserve 2 bytes for the JSON array brackets `[]`.
+    let mut used_bytes = 2usize;
     let mut any_truncated = false;
 
     for n in raw_notes {
-        let remaining_bytes = CONTEXT_NOTES_MAX_BYTES.saturating_sub(used_bytes);
-        if remaining_bytes < 16 {
+        let sep_bytes = if out.is_empty() { 0 } else { 1 };
+        let remaining_bytes = CONTEXT_NOTES_MAX_BYTES.saturating_sub(used_bytes + sep_bytes);
+        if remaining_bytes < 64 {
             any_truncated = true;
             break;
         }
-        let (excerpt, truncated) =
-            truncate_excerpt(&n.text, CONTEXT_NOTE_MAX_CHARS, remaining_bytes);
-        used_bytes += excerpt.len();
-        if truncated {
-            any_truncated = true;
+
+        let mut note_truncated = false;
+        let mut bounded_tags: Vec<String> = Vec::new();
+        for (idx, tag) in n.tags.iter().enumerate() {
+            if idx >= CONTEXT_NOTE_MAX_TAGS {
+                note_truncated = true;
+                break;
+            }
+            let (clipped_tag, was_clipped) = truncate_excerpt(
+                tag,
+                CONTEXT_NOTE_MAX_TAG_CHARS,
+                CONTEXT_NOTE_MAX_TAG_CHARS * 4,
+            );
+            if was_clipped {
+                note_truncated = true;
+            }
+            bounded_tags.push(clipped_tag);
         }
-        out.push(ContextNote {
+
+        let (excerpt, text_clipped) =
+            truncate_excerpt(&n.text, CONTEXT_NOTE_MAX_CHARS, remaining_bytes);
+        if text_clipped {
+            note_truncated = true;
+        }
+
+        let mut candidate = ContextNote {
             id: n.id,
             timestamp: n.timestamp,
             category: n.category,
             text: excerpt,
-            tags: n.tags,
-            truncated,
-        });
+            tags: bounded_tags,
+            truncated: note_truncated,
+        };
+
+        let mut serialized_len = serde_json::to_string(&candidate)
+            .map(|s| s.len())
+            .unwrap_or(usize::MAX);
+
+        // If full serialized JSON (including tags + escaping + keys) still exceeds remaining budget,
+        // drop tags first, then progressively shrink `text` until it fits.
+        if serialized_len > remaining_bytes && !candidate.tags.is_empty() {
+            candidate.tags.clear();
+            candidate.truncated = true;
+            serialized_len = serde_json::to_string(&candidate)
+                .map(|s| s.len())
+                .unwrap_or(usize::MAX);
+        }
+
+        if serialized_len > remaining_bytes {
+            candidate.truncated = true;
+            let mut max_text_bytes =
+                remaining_bytes.saturating_sub(serialized_len.saturating_sub(candidate.text.len()));
+            while serialized_len > remaining_bytes && max_text_bytes >= 8 {
+                let (shorter, _) =
+                    truncate_excerpt(&n.text, CONTEXT_NOTE_MAX_CHARS, max_text_bytes);
+                candidate.text = shorter;
+                serialized_len = serde_json::to_string(&candidate)
+                    .map(|s| s.len())
+                    .unwrap_or(usize::MAX);
+                max_text_bytes /= 2;
+            }
+        }
+
+        if serialized_len > remaining_bytes {
+            any_truncated = true;
+            break;
+        }
+
+        if candidate.truncated {
+            any_truncated = true;
+        }
+        used_bytes += sep_bytes + serialized_len;
+        out.push(candidate);
     }
 
     (out, any_truncated)
