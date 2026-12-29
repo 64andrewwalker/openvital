@@ -1,5 +1,5 @@
 use anyhow::Result;
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Local, NaiveDate, Utc};
 use rusqlite::params;
 
 use crate::models::metric::{Category, Metric};
@@ -140,6 +140,18 @@ impl Database {
         let start = format!("{}T00:00:00", from);
         let end = format!("{}T23:59:59", to);
         self.query_by_range_str(&start, &end)
+    }
+
+    pub(crate) fn query_by_local_date_range(
+        &self,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Result<Vec<Metric>> {
+        // Include adjacent UTC dates, then use each instant's actual offset across DST changes.
+        let mut entries =
+            self.query_by_date_range(from.pred_opt().unwrap_or(from), to.succ_opt().unwrap_or(to))?;
+        entries.retain(|m| (from..=to).contains(&m.timestamp.with_timezone(&Local).date_naive()));
+        Ok(entries)
     }
 
     fn query_by_range_str(&self, start: &str, end: &str) -> Result<Vec<Metric>> {

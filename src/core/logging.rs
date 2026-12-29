@@ -62,6 +62,7 @@ pub fn log_blood_pressure(
     let sys_metric = crate::core::units::from_input(systolic, "bp_systolic", &config.units);
     let dia_metric = crate::core::units::from_input(diastolic, "bp_diastolic", &config.units);
 
+    let tx = db.transaction()?;
     let m1 = log_metric(
         db,
         config,
@@ -86,12 +87,14 @@ pub fn log_blood_pressure(
             date,
         },
     )?;
+    tx.commit()?;
     Ok((m1, m2))
 }
 
 /// Batch-log metrics from a JSON array string. Returns created Metrics.
 pub fn log_batch(db: &Database, config: &Config, batch_json: &str) -> Result<Vec<Metric>> {
     let entries: Vec<serde_json::Value> = serde_json::from_str(batch_json)?;
+    let tx = db.transaction()?;
     let mut results = Vec::new();
 
     for entry in &entries {
@@ -117,6 +120,7 @@ pub fn log_batch(db: &Database, config: &Config, batch_json: &str) -> Result<Vec
         results.push(m);
     }
 
+    tx.commit()?;
     Ok(results)
 }
 

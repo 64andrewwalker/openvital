@@ -99,7 +99,7 @@ fn compute_current(db: &Database, goal: &Goal, today: NaiveDate) -> Result<Optio
         Timeframe::Monthly => (today.with_day(1).unwrap(), today),
     };
 
-    let entries = db.query_by_date_range(start_date, end_date)?;
+    let entries = db.query_by_local_date_range(start_date, end_date)?;
     let filtered_entries: Vec<_> = entries
         .iter()
         .filter(|m| m.metric_type == goal.metric_type)

@@ -208,6 +208,30 @@ fn test_log_metric_multiple_entries_accumulate() {
 // ── log_batch ────────────────────────────────────────────────────────────────
 
 #[test]
+fn rollback_batch_when_later_entry_lacks_value() {
+    let (_dir, db) = common::setup_db();
+    let json = r#"[{"type":"weight","value":70},{"type":"sleep"}]"#;
+    assert!(log_batch(&db, &default_config(), json).is_err());
+    assert!(db.query_all(None, None, None).unwrap().is_empty());
+}
+
+#[test]
+fn rollback_blood_pressure_when_diastolic_insert_fails() {
+    let (dir, db) = common::setup_db();
+    let conn = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_diastolic BEFORE INSERT ON metrics
+         WHEN NEW.type = 'bp_diastolic'
+         BEGIN SELECT RAISE(ABORT, 'diastolic rejected'); END;",
+    )
+    .unwrap();
+    let err =
+        log_blood_pressure(&db, &default_config(), "120/80", None, None, None, None).unwrap_err();
+    assert!(err.to_string().contains("diastolic rejected"));
+    assert!(db.query_all(None, None, None).unwrap().is_empty());
+}
+
+#[test]
 fn test_log_batch_basic() {
     let (_dir, db) = common::setup_db();
     let config = default_config();

@@ -56,7 +56,7 @@ pub struct ConsecutivePainAlert {
 /// Compute the daily status overview.
 pub fn compute(db: &Database, config: &Config) -> Result<StatusData> {
     let today = Local::now().date_naive();
-    let entries = db.query_by_date(today)?;
+    let entries = db.query_by_local_date_range(today, today)?;
 
     let logged: Vec<String> = entries.iter().map(|m| m.metric_type.clone()).collect();
 
