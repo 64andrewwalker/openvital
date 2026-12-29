@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/64andrewwalker/openvital/compare/v0.5.0...v0.5.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **storage:** roll back partial writes and respect local calendar days ([#35](https://github.com/64andrewwalker/openvital/issues/35)) ([7c3a03d](https://github.com/64andrewwalker/openvital/commit/7c3a03dcaa380cc66ddb811cd5641db8ee1d9fd0))
+
 ## [0.5.0](https://github.com/64andrewwalker/openvital/compare/v0.4.2...v0.5.0) (2026-02-21)
 
 
