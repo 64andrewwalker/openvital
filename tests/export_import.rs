@@ -3,6 +3,31 @@ mod common;
 use chrono::NaiveDate;
 use openvital::core::export;
 
+#[test]
+fn rollback_json_when_later_timestamp_is_invalid() {
+    let (_dir, db) = common::setup_db();
+    let json = r#"[{"type":"weight","value":70},{"type":"sleep","value":8,"timestamp":"bad"}]"#;
+    assert!(export::import_json(&db, json).is_err());
+    assert!(db.query_all(None, None, None).unwrap().is_empty());
+}
+
+#[test]
+fn rollback_combined_import_when_medications_are_invalid() {
+    let (_dir, db) = common::setup_db();
+    let json = r#"{"metrics":[{"type":"weight","value":70}],"medications":[{}]}"#;
+    assert!(export::import_json_auto(&db, json).is_err());
+    assert!(db.query_all(None, None, None).unwrap().is_empty());
+}
+
+#[test]
+fn rollback_csv_when_later_value_is_invalid() {
+    let (_dir, db) = common::setup_db();
+    let csv =
+        "timestamp,type,value\n2026-01-01T00:00:00Z,weight,70\n2026-01-02T00:00:00Z,weight,bad";
+    assert!(export::import_csv(&db, csv).is_err());
+    assert!(db.query_all(None, None, None).unwrap().is_empty());
+}
+
 /// Scenario: Export to CSV includes all entries
 #[test]
 fn test_export_csv() {

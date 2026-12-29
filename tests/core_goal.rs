@@ -1,6 +1,6 @@
 mod common;
 
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, Duration, Local};
 use openvital::core::goal;
 use openvital::models::goal::{Direction, Timeframe};
 
@@ -275,18 +275,14 @@ fn test_goal_status_weekly_none_when_no_entries_this_week() {
     .unwrap();
 
     // Insert data for a past week (2 weeks ago)
-    let two_weeks_ago = NaiveDate::from_ymd_opt(2026, 2, 2).unwrap();
+    let two_weeks_ago = Local::now().date_naive() - Duration::weeks(2);
     db.insert_metric(&common::make_metric("cardio", 60.0, two_weeks_ago))
         .unwrap();
 
-    // Only a weekly goal checking *this* week should find no data this week
-    // (assuming today is 2026-02-18, which is in the week of Mon 2026-02-16)
     let statuses = goal::goal_status(&db, None).unwrap();
     let s = &statuses[0];
-    // 2026-02-02 is in the week Mon 2026-01-26..Sun 2026-02-01 or Mon 2026-02-02..
-    // Let compute_current decide; if entry falls in current week it will have a value
-    // The important thing: it should not panic and returns a valid GoalStatus
     assert_eq!(s.metric_type, "cardio");
+    assert_eq!(s.current_value, None);
 }
 
 // ── goal_status – monthly ────────────────────────────────────────────────────
@@ -304,16 +300,15 @@ fn test_goal_status_monthly_uses_latest_value() {
     )
     .unwrap();
 
-    let d1 = NaiveDate::from_ymd_opt(2026, 2, 1).unwrap();
-    let d2 = NaiveDate::from_ymd_opt(2026, 2, 10).unwrap();
-    db.insert_metric(&common::make_metric("weight", 80.0, d1))
-        .unwrap();
-    db.insert_metric(&common::make_metric("weight", 76.0, d2))
+    let today = Local::now().date_naive();
+    let mut earlier = common::make_metric("weight", 80.0, today);
+    earlier.timestamp -= Duration::hours(1);
+    db.insert_metric(&earlier).unwrap();
+    db.insert_metric(&common::make_metric("weight", 76.0, today))
         .unwrap();
 
     let statuses = goal::goal_status(&db, None).unwrap();
     let s = &statuses[0];
-    // query_by_type with limit=1 returns the most-recent entry
     assert!((s.current_value.unwrap() - 76.0).abs() < f64::EPSILON);
     // 76 > 75, goal not met
     assert!(!s.is_met);
@@ -332,7 +327,7 @@ fn test_goal_status_monthly_met() {
     )
     .unwrap();
 
-    let d = NaiveDate::from_ymd_opt(2026, 2, 15).unwrap();
+    let d = Local::now().date_naive();
     db.insert_metric(&common::make_metric("weight", 74.5, d))
         .unwrap();
 
@@ -422,7 +417,7 @@ fn test_goal_status_progress_string_below_at_target() {
     )
     .unwrap();
 
-    let d = NaiveDate::from_ymd_opt(2026, 2, 10).unwrap();
+    let d = Local::now().date_naive();
     db.insert_metric(&common::make_metric("weight", 75.0, d))
         .unwrap();
 

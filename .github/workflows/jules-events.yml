@@ -12,8 +12,8 @@ permissions:
   issues: write
 
 concurrency:
-  group: jules-events-${{ github.event_name }}-${{ github.event.number || github.event.issue.number }}
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   JULES_API_URL: https://jules.googleapis.com/v1alpha

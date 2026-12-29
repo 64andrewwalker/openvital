@@ -65,6 +65,13 @@ struct ImportEntry {
 /// Import metrics from JSON string (array of entries).
 pub fn import_json(db: &Database, json_str: &str) -> Result<usize> {
     let entries: Vec<ImportEntry> = serde_json::from_str(json_str)?;
+    let tx = db.transaction()?;
+    let count = insert_entries(db, entries)?;
+    tx.commit()?;
+    Ok(count)
+}
+
+fn insert_entries(db: &Database, entries: Vec<ImportEntry>) -> Result<usize> {
     let mut count = 0;
     for e in entries {
         let mut m = Metric::new(e.metric_type.clone(), e.value);
@@ -102,19 +109,20 @@ pub fn import_json_auto(db: &Database, json_str: &str) -> Result<(usize, usize)>
     let parsed: serde_json::Value = serde_json::from_str(json_str)?;
 
     // Check if it's an object with "metrics" and/or "medications" keys
-    if let Some(obj) = parsed.as_object()
+    if let serde_json::Value::Object(mut obj) = parsed
         && (obj.contains_key("metrics") || obj.contains_key("medications"))
     {
+        let tx = db.transaction()?;
         let mut metric_count = 0;
         let mut med_count = 0;
 
-        if let Some(metrics) = obj.get("metrics") {
-            let entries_str = serde_json::to_string(metrics)?;
-            metric_count = import_json(db, &entries_str)?;
+        if let Some(metrics) = obj.remove("metrics") {
+            metric_count = insert_entries(db, serde_json::from_value(metrics)?)?;
         }
         if let Some(meds) = obj.get("medications") {
             med_count = import_medications(db, meds)?;
         }
+        tx.commit()?;
         return Ok((metric_count, med_count));
     }
 
@@ -138,6 +146,7 @@ fn import_medications(db: &Database, meds_value: &serde_json::Value) -> Result<u
 pub fn import_csv(db: &Database, csv_str: &str) -> Result<usize> {
     let mut lines = csv_str.lines();
     let _header = lines.next(); // skip header
+    let tx = db.transaction()?;
     let mut count = 0;
     for line in lines {
         let line = line.trim();
@@ -187,5 +196,6 @@ pub fn import_csv(db: &Database, csv_str: &str) -> Result<usize> {
         db.insert_metric(&m)?;
         count += 1;
     }
+    tx.commit()?;
     Ok(count)
 }
